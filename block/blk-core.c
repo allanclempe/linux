@@ -1023,6 +1023,8 @@ int bio_poll(struct bio *bio, struct io_comp_batch *iob, unsigned int flags)
 EXPORT_SYMBOL_GPL(bio_poll);
 
 static const struct blk_dm_poller_ops *blk_dm_poller;
+static void (*blk_crypt_poll_flush_fn)(void);
+static DEFINE_PER_CPU(unsigned int, blk_bdev_poll_depth);
 
 void blk_register_dm_poller(const struct blk_dm_poller_ops *ops)
 {
@@ -1036,6 +1038,26 @@ void blk_unregister_dm_poller(const struct blk_dm_poller_ops *ops)
 		WRITE_ONCE(blk_dm_poller, NULL);
 }
 EXPORT_SYMBOL_GPL(blk_unregister_dm_poller);
+
+void blk_register_crypt_poll_flush(void (*fn)(void))
+{
+	WRITE_ONCE(blk_crypt_poll_flush_fn, fn);
+}
+EXPORT_SYMBOL_GPL(blk_register_crypt_poll_flush);
+
+void blk_unregister_crypt_poll_flush(void (*fn)(void))
+{
+	if (READ_ONCE(blk_crypt_poll_flush_fn) == fn)
+		WRITE_ONCE(blk_crypt_poll_flush_fn, NULL);
+}
+EXPORT_SYMBOL_GPL(blk_unregister_crypt_poll_flush);
+
+bool blk_in_bdev_poll(void)
+{
+	return in_task() && !irqs_disabled() &&
+	       raw_cpu_read(blk_bdev_poll_depth) > 0;
+}
+EXPORT_SYMBOL_GPL(blk_in_bdev_poll);
 
 bool blk_bdev_can_poll_direct(struct block_device *bdev)
 {
@@ -1059,7 +1081,7 @@ bool blk_bdev_can_poll_direct(struct block_device *bdev)
 }
 EXPORT_SYMBOL_GPL(blk_bdev_can_poll_direct);
 
-int blk_bdev_poll_once(struct block_device *bdev)
+static int __blk_bdev_poll_once(struct block_device *bdev)
 {
 	struct request_queue *q;
 	int ret = 0;
@@ -1100,6 +1122,25 @@ int blk_bdev_poll_once(struct block_device *bdev)
 			return ops->poll_once(bdev);
 	}
 	return 0;
+}
+
+int blk_bdev_poll_once(struct block_device *bdev)
+{
+	unsigned int depth;
+	int ret;
+
+	migrate_disable();
+	depth = raw_cpu_inc_return(blk_bdev_poll_depth);
+	ret = __blk_bdev_poll_once(bdev);
+	raw_cpu_dec(blk_bdev_poll_depth);
+	if (depth == 1 && ret > 0) {
+		void (*flush)(void) = READ_ONCE(blk_crypt_poll_flush_fn);
+
+		if (flush)
+			flush();
+	}
+	migrate_enable();
+	return ret;
 }
 EXPORT_SYMBOL_GPL(blk_bdev_poll_once);
 

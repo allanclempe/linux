@@ -904,6 +904,85 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		unsigned int part_kb = READ_ONCE(verify_read_part_kb);
 		u64 part_bytes = (u64)part_kb * SZ_1K;
 
+		/*
+		 * Fast path for single-stripe contiguous verified reads: do one
+		 * btrfs_map_block() and one btrfs_lookup_bio_sums() for the whole
+		 * bio, then split and hand each piece its checksum slice.
+		 */
+		if (!bioc && map_length == length &&
+		    bbio->bio.bi_pool != &btrfs_clone_bioset &&
+		    part_bytes >= fs_info->sectorsize &&
+		    map_length > part_bytes &&
+		    btrfs_read_needs_verify(bbio)) {
+			bool nomerge = bbio->sync_direct_read &&
+				       READ_ONCE(verify_read_nomerge);
+			u8 *all_csum;
+			size_t csum_off = 0;
+
+			bbio->saved_iter = bio->bi_iter;
+			ret = btrfs_lookup_bio_sums(bbio);
+			status = errno_to_blk_status(ret);
+			if (status)
+				goto fail;
+
+			all_csum = bbio->csum;
+			bbio->csum = NULL;
+
+			while (bbio->bio.bi_iter.bi_size > part_bytes) {
+				struct btrfs_bio *split;
+				size_t slice_csum = (part_bytes >> fs_info->sectorsize_bits) *
+						    fs_info->csum_size;
+
+				split = btrfs_split_bio(fs_info, bbio, part_bytes);
+				if (IS_ERR(split))
+					break;
+				if (all_csum) {
+					if (slice_csum <= BTRFS_BIO_INLINE_CSUM_SIZE) {
+						split->csum = split->csum_inline;
+					} else {
+						split->csum = kmalloc(slice_csum, GFP_NOFS);
+						if (!split->csum) {
+							btrfs_bio_end_io(split, BLK_STS_RESOURCE);
+							smap.physical += part_bytes;
+							csum_off += slice_csum;
+							break;
+						}
+					}
+					memcpy(split->csum, all_csum + csum_off, slice_csum);
+				}
+				split->saved_iter = split->bio.bi_iter;
+				if (nomerge)
+					split->bio.bi_opf |= REQ_NOMERGE;
+				btrfs_bio_counter_inc_blocked(fs_info);
+				btrfs_submit_bio(&split->bio, NULL, &smap, mirror_num);
+				smap.physical += part_bytes;
+				csum_off += slice_csum;
+			}
+
+			if (all_csum) {
+				size_t rem_csum = (bbio->bio.bi_iter.bi_size >>
+						   fs_info->sectorsize_bits) *
+						  fs_info->csum_size;
+
+				if (rem_csum <= BTRFS_BIO_INLINE_CSUM_SIZE) {
+					memcpy(bbio->csum_inline, all_csum + csum_off, rem_csum);
+					bbio->csum = bbio->csum_inline;
+					if (all_csum != bbio->csum_inline)
+						kvfree(all_csum);
+				} else if (csum_off == 0) {
+					bbio->csum = all_csum;
+				} else {
+					memmove(all_csum, all_csum + csum_off, rem_csum);
+					bbio->csum = all_csum;
+				}
+			}
+			bbio->saved_iter = bbio->bio.bi_iter;
+			if (nomerge)
+				bbio->bio.bi_opf |= REQ_NOMERGE;
+			btrfs_submit_bio(&bbio->bio, NULL, &smap, mirror_num);
+			return true;
+		}
+
 		if (part_bytes >= fs_info->sectorsize &&
 		    btrfs_read_needs_verify(bbio)) {
 			if (map_length > part_bytes) {

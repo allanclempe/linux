@@ -13,6 +13,9 @@ struct blk_dm_poller_ops {
 
 void blk_register_dm_poller(const struct blk_dm_poller_ops *ops);
 void blk_unregister_dm_poller(const struct blk_dm_poller_ops *ops);
+void blk_register_crypt_poll_flush(void (*fn)(void));
+void blk_unregister_crypt_poll_flush(void (*fn)(void));
+bool blk_in_bdev_poll(void);
 bool blk_bdev_can_poll_direct(struct block_device *bdev);
 int blk_bdev_poll_once(struct block_device *bdev);
 

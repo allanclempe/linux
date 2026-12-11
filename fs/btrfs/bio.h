@@ -16,7 +16,7 @@ struct btrfs_bio;
 struct btrfs_fs_info;
 struct btrfs_inode;
 
-#define BTRFS_BIO_INLINE_CSUM_SIZE	64
+#define BTRFS_BIO_INLINE_CSUM_SIZE	128
 
 typedef void (*btrfs_bio_end_io_t)(struct btrfs_bio *bbio);
 

@@ -9,6 +9,7 @@
  */
 
 #include <linux/arch_topology.h>
+#include <linux/blk-bdev-poll.h>
 #include <linux/completion.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
@@ -282,9 +283,19 @@ static bool pcore_wq = true;
 module_param(pcore_wq, bool, 0644);
 MODULE_PARM_DESC(pcore_wq, "Dispatch bulk kcryptd work across per-CPU high-priority P-core workqueue");
 
+static bool remote_cluster_write = true;
+module_param(remote_cluster_write, bool, 0644);
+MODULE_PARM_DESC(remote_cluster_write, "Prefer P-cores outside caller cache cluster for bulk write encryption");
+
+static bool inline_poll_read = true;
+module_param(inline_poll_read, bool, 0644);
+MODULE_PARM_DESC(inline_poll_read, "Decrypt the final polled read chunk inline on the polling P-core");
+
 static bool split_read_nomerge = false;
 module_param(split_read_nomerge, bool, 0644);
 MODULE_PARM_DESC(split_read_nomerge, "Mark dm-crypt split read pieces REQ_NOMERGE");
+
+static DEFINE_PER_CPU(struct dm_crypt_io *, dm_crypt_poll_deferred_read);
 
 static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, bool no_split)
 {
@@ -1551,15 +1562,54 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
 	u64 iv_step = large_iv ? 1 : sector_step;
 
+#ifndef CONFIG_HIGHMEM
+	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+		struct arm64_xts_seg segs[16];
+		unsigned int nr_segs = 0;
+		u64 start_iv = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
+					  ctx->cc_sector;
+
+		while (nr_segs < ARRAY_SIZE(segs) &&
+		       ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+			struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
+			struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
+			unsigned int chunk = round_down(min(bv_in.bv_len, bv_out.bv_len),
+							sector_size);
+			unsigned int n_sectors;
+
+			if (unlikely(!chunk))
+				return BLK_STS_IOERR;
+
+			segs[nr_segs].src = (const u8 *)page_address(bv_in.bv_page) +
+					    bv_in.bv_offset;
+			segs[nr_segs].dst = (u8 *)page_address(bv_out.bv_page) +
+					    bv_out.bv_offset;
+			segs[nr_segs].len = chunk;
+			nr_segs++;
+
+			n_sectors = chunk / sector_size;
+			ctx->cc_sector += (u64)n_sectors * sector_step;
+			ctx->tag_offset += n_sectors;
+			bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
+			bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
+		}
+
+		arm64_ce_aes_xts_plain64_crypt_segs(tfm, segs, nr_segs,
+						    sector_size, start_iv,
+						    iv_step, encrypt);
+		if (!atomic && in_task())
+			cond_resched();
+	}
+#else
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 		struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
 		struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
-		unsigned int chunk = min(bv_in.bv_len, bv_out.bv_len);
+		unsigned int chunk = round_down(min(bv_in.bv_len, bv_out.bv_len),
+						sector_size);
 		unsigned int n_sectors;
 		u64 iv_sector;
 		u8 *src_base, *dst_base;
 
-		chunk = round_down(chunk, sector_size);
 		if (unlikely(!chunk))
 			return BLK_STS_IOERR;
 
@@ -1593,6 +1643,7 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 		if (!atomic && in_task())
 			cond_resched();
 	}
+#endif
 
 	return BLK_STS_OK;
 }
@@ -2336,6 +2387,66 @@ static void kcryptd_bulk_crypt(struct work_struct *work)
 	sched_util_min_scope_exit(previous);
 }
 
+static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
+{
+	struct crypt_config *cc = io->cc;
+
+	if (io->base_bio->bi_iter.bi_size > PAGE_SIZE) {
+		if (READ_ONCE(pcore_wq) && cc->pcore_queue && cc->nr_pcores) {
+			unsigned int nr = cc->nr_pcores;
+			unsigned int cur = raw_smp_processor_id();
+			bool prefer_remote = (bio_data_dir(io->base_bio) == WRITE) &&
+					     READ_ONCE(remote_cluster_write);
+			unsigned int cpu = cur;
+			unsigned int tries;
+
+			for (tries = 0; tries < nr; tries++) {
+				unsigned int idx = atomic_fetch_inc_relaxed(&cc->pcore_rr);
+				unsigned int cand = cc->pcore_cpus[idx % nr];
+
+				if (nr > 1 && cand == cur)
+					continue;
+				if (prefer_remote &&
+				    topology_cluster_id(cand) == topology_cluster_id(cur))
+					continue;
+				if (cpu_online(cand)) {
+					cpu = cand;
+					break;
+				}
+			}
+			if (cpu == cur && nr > 1) {
+				unsigned int idx = atomic_fetch_inc_relaxed(&cc->pcore_rr);
+				unsigned int cand = cc->pcore_cpus[idx % nr];
+
+				if (cand == cur)
+					cand = cc->pcore_cpus[(idx + 1) % nr];
+				if (cpu_online(cand))
+					cpu = cand;
+			}
+			if (likely(cpu_online(cpu))) {
+				INIT_WORK(&io->work, kcryptd_crypt);
+				queue_work_on(cpu, cc->pcore_queue, &io->work);
+				return;
+			}
+		}
+		if (cc->bulk_util_min && READ_ONCE(bulk_pcore_hint)) {
+			INIT_WORK(&io->work, kcryptd_bulk_crypt);
+			queue_work(cc->crypt_queue, &io->work);
+			return;
+		}
+	}
+	INIT_WORK(&io->work, kcryptd_crypt);
+	queue_work(cc->crypt_queue, &io->work);
+}
+
+static void dm_crypt_poll_flush_deferred(void)
+{
+	struct dm_crypt_io *io = raw_cpu_xchg(dm_crypt_poll_deferred_read, NULL);
+
+	if (io)
+		kcryptd_crypt_read_convert(io);
+}
+
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
@@ -2359,30 +2470,18 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	if (io->base_bio->bi_iter.bi_size > PAGE_SIZE) {
-		if (READ_ONCE(pcore_wq) && cc->pcore_queue && cc->nr_pcores) {
-			unsigned int nr = cc->nr_pcores;
-			unsigned int cur = raw_smp_processor_id();
-			unsigned int idx = atomic_fetch_inc_relaxed(&cc->pcore_rr);
-			unsigned int cpu;
+	if (bio_data_dir(io->base_bio) == READ &&
+	    READ_ONCE(inline_poll_read) && cc->fast_xts &&
+	    blk_in_bdev_poll()) {
+		struct dm_crypt_io *prev;
 
-			if (nr > 1 && cc->pcore_cpus[idx % nr] == cur)
-				idx = atomic_fetch_inc_relaxed(&cc->pcore_rr);
-			cpu = cc->pcore_cpus[idx % nr];
-			if (likely(cpu_online(cpu))) {
-				INIT_WORK(&io->work, kcryptd_crypt);
-				queue_work_on(cpu, cc->pcore_queue, &io->work);
-				return;
-			}
-		}
-		if (cc->bulk_util_min && READ_ONCE(bulk_pcore_hint)) {
-			INIT_WORK(&io->work, kcryptd_bulk_crypt);
-			queue_work(cc->crypt_queue, &io->work);
-			return;
-		}
+		prev = raw_cpu_xchg(dm_crypt_poll_deferred_read, io);
+		if (prev)
+			kcryptd_queue_crypt_now(prev);
+		return;
 	}
-	INIT_WORK(&io->work, kcryptd_crypt);
-	queue_work(cc->crypt_queue, &io->work);
+
+	kcryptd_queue_crypt_now(io);
 }
 
 static void crypt_free_tfms_aead(struct crypt_config *cc)
@@ -2874,6 +2973,8 @@ static void crypt_dtr(struct dm_target *ti)
 	spin_lock(&dm_crypt_clients_lock);
 	WARN_ON(!dm_crypt_clients_n);
 	dm_crypt_clients_n--;
+	if (!dm_crypt_clients_n)
+		blk_unregister_crypt_poll_flush(dm_crypt_poll_flush_deferred);
 	crypt_calculate_pages_per_client();
 	spin_unlock(&dm_crypt_clients_lock);
 
@@ -3444,6 +3545,8 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 
 	spin_lock(&dm_crypt_clients_lock);
 	dm_crypt_clients_n++;
+	if (dm_crypt_clients_n == 1)
+		blk_register_crypt_poll_flush(dm_crypt_poll_flush_deferred);
 	crypt_calculate_pages_per_client();
 	spin_unlock(&dm_crypt_clients_lock);
 
