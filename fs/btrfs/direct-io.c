@@ -51,6 +51,7 @@ struct btrfs_dio_data {
 	bool updated_isize;
 	bool sync_direct_read;
 	bool sync_direct_write;
+	bool shared_ordered;
 	struct btrfs_bio *deferred_csum_bbio;
 };
 
@@ -788,7 +789,8 @@ static int btrfs_dio_iomap_end(struct inode *inode, loff_t pos, loff_t length,
 		 * So for the OE at dio_data->ordered, it's the part that is not
 		 * submitted, and should be marked as fully truncated.
 		 */
-		btrfs_mark_ordered_extent_truncated(dio_data->ordered, 0);
+		btrfs_mark_ordered_extent_truncated(dio_data->ordered,
+				dio_data->shared_ordered ? written : 0);
 		btrfs_finish_ordered_extent(dio_data->ordered,
 					    pos + written, length - written, true);
 		ret = -ENOTBLK;
@@ -901,16 +903,21 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 	 * remaining pages is blocked on the outstanding ordered extent.
 	 */
 	if (iter->flags & IOMAP_WRITE) {
-		int ret;
+		if (dio_data->shared_ordered) {
+			refcount_inc(&dio_data->ordered->refs);
+			bbio->ordered = dio_data->ordered;
+		} else {
+			int ret;
 
-		ret = btrfs_extract_ordered_extent(bbio, dio_data->ordered);
-		if (ret) {
-			btrfs_finish_ordered_extent(dio_data->ordered,
-						    file_offset, dip->bytes,
-						    !ret);
-			bio->bi_status = errno_to_blk_status(ret);
-			iomap_dio_bio_end_io(bio);
-			return;
+			ret = btrfs_extract_ordered_extent(bbio, dio_data->ordered);
+			if (ret) {
+				btrfs_finish_ordered_extent(dio_data->ordered,
+							    file_offset, dip->bytes,
+							    !ret);
+				bio->bi_status = errno_to_blk_status(ret);
+				iomap_dio_bio_end_io(bio);
+				return;
+			}
 		}
 	}
 
@@ -938,12 +945,13 @@ static void btrfs_dio_after_submit(const struct kiocb *iocb, void *private)
 
 static size_t btrfs_pipeline_write_size(const struct iomap_iter *iter)
 {
-	const struct btrfs_dio_data *data = iter->private;
+	struct btrfs_dio_data *data = iter->private;
 	unsigned int kb = READ_ONCE(pipeline_write_kb);
 
 	if (!kb || !data->ordered ||
 	    !test_bit(BTRFS_ORDERED_REGULAR, &data->ordered->flags))
 		return 0;
+	data->shared_ordered = true;
 	return (size_t)kb * SZ_1K;
 }
 

@@ -2468,10 +2468,10 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 			if (cpu == cur) {
 				if (fallback_idle != cur)
 					cpu = fallback_idle;
-				else if (fallback_remote != cur)
-					cpu = fallback_remote;
 				else if (fallback_any != cur)
 					cpu = fallback_any;
+				else if (fallback_remote != cur)
+					cpu = fallback_remote;
 			}
 			if (likely(cpu_online(cpu))) {
 				INIT_WORK(&io->work, kcryptd_pcore_crypt);
