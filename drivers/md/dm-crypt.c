@@ -32,6 +32,7 @@
 #include <linux/atomic.h>
 #include <linux/scatterlist.h>
 #include <linux/sched/topology.h>
+#include <uapi/linux/sched/types.h>
 #include <linux/rbtree.h>
 #include <linux/ctype.h>
 #include <asm/page.h>
@@ -87,7 +88,11 @@ struct dm_crypt_io {
 	u8 *integrity_metadata;
 	bool integrity_metadata_from_pool:1;
 
-	struct work_struct work;
+	union {
+		struct work_struct work;
+		struct kthread_work kwork;
+	};
+	struct kcryptd_pcore_worker *pcore_worker;
 
 	struct convert_context ctx;
 
@@ -157,6 +162,12 @@ enum cipher_flags {
 	CRYPT_KEY_MAC_SIZE_SET,		/* The integrity_key_size option was used */
 };
 
+struct kcryptd_pcore_worker {
+	struct kthread_worker *worker;
+	unsigned int cpu;
+	unsigned int applied_util_min;
+};
+
 /*
  * The fields in here must be read only after initialization.
  */
@@ -168,8 +179,7 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
-	struct workqueue_struct *pcore_queue;
-	unsigned int *pcore_cpus;
+	struct kcryptd_pcore_worker *pcore_workers;
 	unsigned int nr_pcores;
 	atomic_t pcore_rr;
 	unsigned int bulk_util_min;
@@ -287,9 +297,9 @@ static bool pcore_prefer_idle = true;
 module_param(pcore_prefer_idle, bool, 0644);
 MODULE_PARM_DESC(pcore_prefer_idle, "Prefer idle P-cores when dispatching bulk kcryptd work");
 
-static unsigned int pcore_util_min = 0;
+static unsigned int pcore_util_min = SCHED_CAPACITY_SCALE;
 module_param(pcore_util_min, uint, 0644);
-MODULE_PARM_DESC(pcore_util_min, "uclamp util_min hint for per-CPU P-core bulk kcryptd workers (0 disables)");
+MODULE_PARM_DESC(pcore_util_min, "Persistent uclamp util_min hint for dedicated P-core kcryptd workers (0 disables)");
 
 static bool remote_cluster_write = false;
 module_param(remote_cluster_write, bool, 0644);
@@ -2389,23 +2399,34 @@ static void kcryptd_crypt(struct work_struct *work)
 		kcryptd_crypt_write_convert(io);
 }
 
-static void kcryptd_pcore_crypt(struct work_struct *work)
+static void kcryptd_set_worker_uclamp(struct task_struct *task,
+				      unsigned int util_min)
 {
-	struct dm_crypt_io *io = container_of(work, struct dm_crypt_io, work);
-	unsigned int util_min = min_t(unsigned int, READ_ONCE(pcore_util_min),
-				      SCHED_CAPACITY_SCALE);
-	unsigned int previous = 0;
+	struct sched_attr attr = {
+		.size = sizeof(attr),
+		.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN,
+		.sched_util_min = util_min,
+	};
 
-	if (util_min)
-		previous = sched_util_min_scope_enter(util_min);
+	sched_setattr_nocheck(task, &attr);
+}
+
+static void kcryptd_pcore_kwork(struct kthread_work *kwork)
+{
+	struct dm_crypt_io *io = container_of(kwork, struct dm_crypt_io, kwork);
+	struct kcryptd_pcore_worker *w = io->pcore_worker;
+	unsigned int target = min_t(unsigned int, READ_ONCE(pcore_util_min),
+				    SCHED_CAPACITY_SCALE);
+
+	if (unlikely(w && w->applied_util_min != target)) {
+		kcryptd_set_worker_uclamp(current, target);
+		w->applied_util_min = target;
+	}
 
 	if (bio_data_dir(io->base_bio) == READ)
 		kcryptd_crypt_read_convert(io);
 	else
 		kcryptd_crypt_write_convert(io);
-
-	if (util_min)
-		sched_util_min_scope_exit(previous);
 }
 
 static void kcryptd_bulk_crypt(struct work_struct *work)
@@ -2425,7 +2446,7 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 	struct crypt_config *cc = io->cc;
 
 	if (io->base_bio->bi_iter.bi_size > PAGE_SIZE) {
-		if (READ_ONCE(pcore_wq) && cc->pcore_queue && cc->nr_pcores) {
+		if (READ_ONCE(pcore_wq) && cc->pcore_workers && cc->nr_pcores) {
 			unsigned int nr = cc->nr_pcores;
 			unsigned int cur = raw_smp_processor_id();
 			int cur_cluster = topology_cluster_id(cur);
@@ -2434,14 +2455,15 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 					     READ_ONCE(remote_cluster_read);
 			bool prefer_idle = READ_ONCE(pcore_prefer_idle);
 			unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
-			unsigned int cpu = cur;
-			unsigned int fallback_remote = cur;
-			unsigned int fallback_idle = cur;
-			unsigned int fallback_any = cur;
+			int chosen = -1;
+			int fallback_idle = -1;
+			int fallback_any = -1;
+			int fallback_remote = -1;
 			unsigned int tries;
 
 			for (tries = 0; tries < nr; tries++) {
-				unsigned int cand = cc->pcore_cpus[(start + tries) % nr];
+				unsigned int slot = (start + tries) % nr;
+				unsigned int cand = cc->pcore_workers[slot].cpu;
 				bool is_remote;
 				bool is_idle;
 
@@ -2455,27 +2477,30 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 				is_idle = !prefer_idle || idle_cpu(cand);
 
 				if (is_remote && is_idle) {
-					cpu = cand;
+					chosen = slot;
 					break;
 				}
-				if (is_idle && fallback_idle == cur)
-					fallback_idle = cand;
-				if (is_remote && fallback_remote == cur)
-					fallback_remote = cand;
-				if (fallback_any == cur)
-					fallback_any = cand;
+				if (is_idle && fallback_idle < 0)
+					fallback_idle = slot;
+				if (is_remote && fallback_remote < 0)
+					fallback_remote = slot;
+				if (fallback_any < 0)
+					fallback_any = slot;
 			}
-			if (cpu == cur) {
-				if (fallback_idle != cur)
-					cpu = fallback_idle;
-				else if (fallback_any != cur)
-					cpu = fallback_any;
-				else if (fallback_remote != cur)
-					cpu = fallback_remote;
+			if (chosen < 0) {
+				if (fallback_idle >= 0)
+					chosen = fallback_idle;
+				else if (fallback_any >= 0)
+					chosen = fallback_any;
+				else if (fallback_remote >= 0)
+					chosen = fallback_remote;
 			}
-			if (likely(cpu_online(cpu))) {
-				INIT_WORK(&io->work, kcryptd_pcore_crypt);
-				queue_work_on(cpu, cc->pcore_queue, &io->work);
+			if (likely(chosen >= 0)) {
+				struct kcryptd_pcore_worker *w = &cc->pcore_workers[chosen];
+
+				io->pcore_worker = w;
+				kthread_init_work(&io->kwork, kcryptd_pcore_kwork);
+				kthread_queue_work(w->worker, &io->kwork);
 				return;
 			}
 		}
@@ -2986,9 +3011,15 @@ static void crypt_dtr(struct dm_target *ti)
 		destroy_workqueue(cc->io_queue);
 	if (cc->crypt_queue)
 		destroy_workqueue(cc->crypt_queue);
-	if (cc->pcore_queue)
-		destroy_workqueue(cc->pcore_queue);
-	kfree(cc->pcore_cpus);
+	if (cc->pcore_workers) {
+		unsigned int i;
+
+		for (i = 0; i < cc->nr_pcores; i++) {
+			if (cc->pcore_workers[i].worker)
+				kthread_destroy_worker(cc->pcore_workers[i].worker);
+		}
+		kfree(cc->pcore_workers);
+	}
 
 	if (cc->workqueue_id)
 		ida_free(&workqueue_ida, cc->workqueue_id);
@@ -3533,23 +3564,38 @@ static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
 	if (!count)
 		return;
 
-	cc->pcore_cpus = kcalloc(count, sizeof(*cc->pcore_cpus), GFP_KERNEL);
-	if (!cc->pcore_cpus)
+	cc->pcore_workers = kcalloc(count, sizeof(*cc->pcore_workers), GFP_KERNEL);
+	if (!cc->pcore_workers)
 		return;
 
-	for_each_possible_cpu(cpu) {
-		if (arch_scale_cpu_capacity(cpu) > smallest)
-			cc->pcore_cpus[idx++] = cpu;
-	}
+	{
+		unsigned int util_min = min_t(unsigned int,
+					      READ_ONCE(pcore_util_min),
+					      SCHED_CAPACITY_SCALE);
 
-	cc->pcore_queue = alloc_workqueue("kcryptd_pc-%s-%d",
-					  WQ_MEM_RECLAIM | WQ_PERCPU |
-					  WQ_HIGHPRI | WQ_CPU_INTENSIVE,
-					  0, devname, wq_id);
-	if (!cc->pcore_queue) {
-		kfree(cc->pcore_cpus);
-		cc->pcore_cpus = NULL;
-		return;
+		for_each_possible_cpu(cpu) {
+			struct kthread_worker *kw;
+			char name[32];
+
+			if (arch_scale_cpu_capacity(cpu) <= smallest)
+				continue;
+			snprintf(name, sizeof(name), "kcryptd_pc/%u", cpu);
+			kw = kthread_create_worker_on_cpu(cpu, 0, name);
+			if (IS_ERR(kw)) {
+				while (idx--)
+					kthread_destroy_worker(cc->pcore_workers[idx].worker);
+				kfree(cc->pcore_workers);
+				cc->pcore_workers = NULL;
+				return;
+			}
+			set_user_nice(kw->task, MIN_NICE);
+			if (util_min)
+				kcryptd_set_worker_uclamp(kw->task, util_min);
+			cc->pcore_workers[idx].worker = kw;
+			cc->pcore_workers[idx].cpu = cpu;
+			cc->pcore_workers[idx].applied_util_min = util_min;
+			idx++;
+		}
 	}
 	cc->nr_pcores = count;
 	atomic_set(&cc->pcore_rr, 0);
