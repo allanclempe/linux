@@ -287,7 +287,11 @@ static bool pcore_prefer_idle = true;
 module_param(pcore_prefer_idle, bool, 0644);
 MODULE_PARM_DESC(pcore_prefer_idle, "Prefer idle P-cores when dispatching bulk kcryptd work");
 
-static bool remote_cluster_write = true;
+static unsigned int pcore_util_min = SCHED_CAPACITY_SCALE;
+module_param(pcore_util_min, uint, 0644);
+MODULE_PARM_DESC(pcore_util_min, "uclamp util_min hint for per-CPU P-core bulk kcryptd workers (0 disables)");
+
+static bool remote_cluster_write = false;
 module_param(remote_cluster_write, bool, 0644);
 MODULE_PARM_DESC(remote_cluster_write, "Prefer P-cores outside caller cache cluster for bulk write encryption");
 
@@ -2379,6 +2383,25 @@ static void kcryptd_crypt(struct work_struct *work)
 		kcryptd_crypt_write_convert(io);
 }
 
+static void kcryptd_pcore_crypt(struct work_struct *work)
+{
+	struct dm_crypt_io *io = container_of(work, struct dm_crypt_io, work);
+	unsigned int util_min = min_t(unsigned int, READ_ONCE(pcore_util_min),
+				      SCHED_CAPACITY_SCALE);
+	unsigned int previous = 0;
+
+	if (util_min)
+		previous = sched_util_min_scope_enter(util_min);
+
+	if (bio_data_dir(io->base_bio) == READ)
+		kcryptd_crypt_read_convert(io);
+	else
+		kcryptd_crypt_write_convert(io);
+
+	if (util_min)
+		sched_util_min_scope_exit(previous);
+}
+
 static void kcryptd_bulk_crypt(struct work_struct *work)
 {
 	struct dm_crypt_io *io = container_of(work, struct dm_crypt_io, work);
@@ -2444,7 +2467,7 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 					cpu = fallback_any;
 			}
 			if (likely(cpu_online(cpu))) {
-				INIT_WORK(&io->work, kcryptd_crypt);
+				INIT_WORK(&io->work, kcryptd_pcore_crypt);
 				queue_work_on(cpu, cc->pcore_queue, &io->work);
 				return;
 			}

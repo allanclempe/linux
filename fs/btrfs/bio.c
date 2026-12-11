@@ -6,7 +6,9 @@
 
 #include <linux/blk_types.h>
 #include <linux/bio.h>
+#include <linux/crc32.h>
 #include <linux/moduleparam.h>
+#include <linux/unaligned.h>
 #include "bio.h"
 #include "ctree.h"
 #include "volumes.h"
@@ -17,9 +19,13 @@
 #include "file-item.h"
 #include "raid-stripe-tree.h"
 
-static unsigned int verify_read_part_kb = 128;
+static unsigned int verify_read_part_kb = 112;
 module_param(verify_read_part_kb, uint, 0644);
 MODULE_PARM_DESC(verify_read_part_kb, "Split verified data reads into chunks of this size in KiB (0 disables)");
+
+static unsigned int verify_read_tail_kb = 128;
+module_param(verify_read_tail_kb, uint, 0644);
+MODULE_PARM_DESC(verify_read_tail_kb, "Maximum size in KiB of the final inline tail chunk for split verified reads");
 
 static bool verify_read_nomerge = false;
 module_param(verify_read_nomerge, bool, 0644);
@@ -439,19 +445,43 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 		return false;
 
 	if (bbio->csum) {
-		btrfs_bio_for_each_block(paddr, &bbio->bio, &iter, step) {
-			paddrs[(offset / step) % nr_steps] = paddr;
-			offset += step;
+		if (!IS_ENABLED(CONFIG_HIGHMEM) &&
+		    fs_info->csum_type == BTRFS_CSUM_TYPE_CRC32 &&
+		    sectorsize <= PAGE_SIZE) {
+			const u8 *expected = bbio->csum;
+			struct bio_vec bvec;
 
-			if (IS_ALIGNED(offset, sectorsize)) {
-				u8 csum[BTRFS_CSUM_SIZE];
-				const u8 *expected = bbio->csum +
-					((offset - sectorsize) >> fs_info->sectorsize_bits) *
-					fs_info->csum_size;
+			bio_for_each_bvec(bvec, &bbio->bio, iter) {
+				const u8 *addr = page_address(bvec.bv_page) +
+						 bvec.bv_offset;
+				u32 len = bvec.bv_len;
+				u32 off = 0;
 
-				btrfs_calculate_block_csum_pages(fs_info, paddrs, csum);
-				if (unlikely(memcmp(csum, expected, fs_info->csum_size) != 0))
-					return false;
+				while (off < len) {
+					u32 csum = ~crc32c(~(u32)0, addr + off,
+							   sectorsize);
+
+					if (unlikely(csum != get_unaligned_le32(expected)))
+						return false;
+					expected += 4;
+					off += sectorsize;
+				}
+			}
+		} else {
+			btrfs_bio_for_each_block(paddr, &bbio->bio, &iter, step) {
+				paddrs[(offset / step) % nr_steps] = paddr;
+				offset += step;
+
+				if (IS_ALIGNED(offset, sectorsize)) {
+					u8 csum[BTRFS_CSUM_SIZE];
+					const u8 *expected = bbio->csum +
+						((offset - sectorsize) >> fs_info->sectorsize_bits) *
+						fs_info->csum_size;
+
+					btrfs_calculate_block_csum_pages(fs_info, paddrs, csum);
+					if (unlikely(memcmp(csum, expected, fs_info->csum_size) != 0))
+						return false;
+				}
 			}
 		}
 		if (bbio->csum != bbio->csum_inline)
@@ -472,20 +502,20 @@ static void btrfs_simple_end_io(struct bio *bio)
 
 	if (bio->bi_status)
 		btrfs_log_dev_io_error(bio, dev);
-	else if (!irqs_disabled() && is_data_bbio(bbio)) {
+	else if (is_data_bbio(bbio)) {
 		if (bio_op(bio) == REQ_OP_READ &&
-		    in_task() &&
+		    in_task() && !irqs_disabled() &&
 		    READ_ONCE(inline_read_endio) &&
 		    btrfs_try_inline_read_endio(bbio))
 			return;
 		if (bio_op(bio) == REQ_OP_WRITE &&
 		    bbio->sync_direct_write && !bio_is_zone_append(bio)) {
-			if (in_task() && READ_ONCE(inline_write_endio)) {
+			if (in_task() && !irqs_disabled() &&
+			    READ_ONCE(inline_write_endio)) {
 				btrfs_bio_end_io(bbio, BLK_STS_OK);
 				return;
 			}
-			if (!in_hardirq() &&
-			    READ_ONCE(inline_write_softirq) &&
+			if (READ_ONCE(inline_write_softirq) &&
 			    bbio->bio.bi_pool != &btrfs_clone_bioset &&
 			    atomic_read_acquire(&bbio->pending_ios) == 1 &&
 			    READ_ONCE(bbio->status) == BLK_STS_OK &&
@@ -917,7 +947,10 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		map_length = btrfs_append_map_length(bbio, map_length);
 	{
 		unsigned int part_kb = READ_ONCE(verify_read_part_kb);
-		u64 part_bytes = (u64)part_kb * SZ_1K;
+		u64 part_bytes = round_down((u64)part_kb * SZ_1K, fs_info->sectorsize);
+		u64 tail_bytes = max_t(u64, part_bytes,
+				       round_down((u64)READ_ONCE(verify_read_tail_kb) * SZ_1K,
+						  fs_info->sectorsize));
 
 		/*
 		 * Fast path for single-stripe contiguous verified reads: do one
@@ -927,7 +960,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		if (!bioc && map_length == length &&
 		    bbio->bio.bi_pool != &btrfs_clone_bioset &&
 		    part_bytes >= fs_info->sectorsize &&
-		    map_length > part_bytes &&
+		    map_length > tail_bytes &&
 		    btrfs_read_needs_verify(bbio)) {
 			bool nomerge = bbio->sync_direct_read &&
 				       READ_ONCE(verify_read_nomerge);
@@ -943,7 +976,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 			all_csum = bbio->csum;
 			bbio->csum = NULL;
 
-			while (bbio->bio.bi_iter.bi_size > part_bytes) {
+			while (bbio->bio.bi_iter.bi_size > tail_bytes) {
 				struct btrfs_bio *split;
 				size_t slice_csum = (part_bytes >> fs_info->sectorsize_bits) *
 						    fs_info->csum_size;

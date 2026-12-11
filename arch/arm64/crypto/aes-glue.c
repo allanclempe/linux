@@ -678,10 +678,50 @@ void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
 	int rounds = 6 + ctx->key1.key_length / 4;
 	const u32 *rk1 = encrypt ? ctx->key1.key_enc : ctx->key1.key_dec;
 	const u32 *rk2 = ctx->key2.key_enc;
-	u8 tweaks[32 * AES_BLOCK_SIZE];
+	u8 tweaks[48 * AES_BLOCK_SIZE];
 	unsigned int s;
 
 	scoped_ksimd() {
+		if (likely(sector_size && (sector_size & 127) == 0)) {
+			unsigned int total_sectors = 0;
+
+			for (s = 0; s < nr_segs; s++)
+				total_sectors += segs[s].len / sector_size;
+
+			if (likely(total_sectors && total_sectors <= 48)) {
+				unsigned int i, off = 0;
+
+				for (i = 0; i < total_sectors; i++) {
+					*(__le64 *)&tweaks[i * AES_BLOCK_SIZE] =
+						cpu_to_le64(iv_sector);
+					*(__le64 *)&tweaks[i * AES_BLOCK_SIZE + 8] = 0;
+					iv_sector += iv_step;
+				}
+				ce_aes_ecb_encrypt(tweaks, tweaks, rk2, rounds,
+						   total_sectors);
+				for (s = 0; s < nr_segs; s++) {
+					unsigned int n = segs[s].len / sector_size;
+
+					if (!n)
+						continue;
+					if (encrypt)
+						ce_aes_xts_encrypt_pretw(
+							segs[s].dst, segs[s].src,
+							rk1, rounds, sector_size,
+							&tweaks[off * AES_BLOCK_SIZE],
+							n);
+					else
+						ce_aes_xts_decrypt_pretw(
+							segs[s].dst, segs[s].src,
+							rk1, rounds, sector_size,
+							&tweaks[off * AES_BLOCK_SIZE],
+							n);
+					off += n;
+				}
+				return;
+			}
+		}
+
 		for (s = 0; s < nr_segs; s++)
 			arm64_ce_aes_xts_plain64_run(rk1, rk2, rounds,
 						     segs[s].dst, segs[s].src,
