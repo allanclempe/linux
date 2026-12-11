@@ -473,6 +473,13 @@ module_param(s2idle_power_off, bool, 0644);
 MODULE_PARM_DESC(s2idle_power_off,
 		 "Post-M4: full ANS + APCIe power-off during s2idle after CC.SHN (default Y; 0644 opt-out)");
 
+static bool piggyback_cq;
+module_param(piggyback_cq, bool, 0644);
+MODULE_PARM_DESC(piggyback_cq,
+		 "Reap pending IO completions while holding controller lock on submit (default N)");
+
+static DEFINE_PER_CPU(bool, apple_nvme_in_piggyback);
+
 static_assert(sizeof(struct nvme_command) == 64);
 static_assert(sizeof(struct apple_nvmmu_tcb) == 128);
 
@@ -1019,17 +1026,61 @@ static void apple_nvme_ring_locked(struct apple_nvme_queue *q,
 	writel(q->sq_tail, q->sq_db);
 }
 
+static bool apple_nvme_drain_cq(struct apple_nvme_queue *q, bool force,
+				struct io_comp_batch *iob,
+				struct rq_list *direct, bool from_poll);
+static inline void apple_nvme_mark_polled_cqes(struct apple_nvme *anv);
+static void apple_nvme_complete_batch(struct io_comp_batch *iob);
+static void apple_nvme_complete_direct(struct rq_list *direct);
+
+static void apple_nvme_piggyback_drain_locked(struct apple_nvme *anv,
+					      struct apple_nvme_queue *q,
+					      struct io_comp_batch *iob,
+					      struct rq_list *direct,
+					      bool *reaped)
+{
+	if (!READ_ONCE(piggyback_cq) || q->is_adminq ||
+	    raw_cpu_read(apple_nvme_in_piggyback) ||
+	    apple_nvme_m5_retained(anv) || READ_ONCE(anv->detached) ||
+	    apple_nvme_m5_fenced(anv))
+		return;
+
+	if (apple_nvme_drain_cq(q, false, iob, direct, true)) {
+		apple_nvme_mark_polled_cqes(anv);
+		*reaped = true;
+	}
+}
+
+static void apple_nvme_piggyback_complete(struct io_comp_batch *iob,
+					  struct rq_list *direct)
+{
+	migrate_disable();
+	raw_cpu_write(apple_nvme_in_piggyback, true);
+	apple_nvme_complete_direct(direct);
+	if (!rq_list_empty(&iob->req_list))
+		apple_nvme_complete_batch(iob);
+	raw_cpu_write(apple_nvme_in_piggyback, false);
+	migrate_enable();
+}
+
 static void apple_nvme_submit_cmd(struct apple_nvme_queue *q,
 				  struct request *req)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	DEFINE_IO_COMP_BATCH(iob);
+	struct rq_list direct = {};
+	bool reaped = false;
 
 	if (anv->hw->has_lsq_nvmmu)
 		apple_nvme_fill_tcb(q, req);
 
 	spin_lock_irq(&anv->lock);
 	apple_nvme_ring_locked(q, req);
+	apple_nvme_piggyback_drain_locked(anv, q, &iob, &direct, &reaped);
 	spin_unlock_irq(&anv->lock);
+
+	if (reaped)
+		apple_nvme_piggyback_complete(&iob, &direct);
 }
 
 /*
@@ -1868,7 +1919,10 @@ static void apple_nvme_submit_cmds(struct apple_nvme_queue *q,
 				   struct rq_list *rqlist)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
+	DEFINE_IO_COMP_BATCH(iob);
+	struct rq_list direct = {};
 	struct request *req;
+	bool reaped = false;
 
 	if (rq_list_empty(rqlist))
 		return;
@@ -1876,7 +1930,11 @@ static void apple_nvme_submit_cmds(struct apple_nvme_queue *q,
 	spin_lock_irq(&anv->lock);
 	while ((req = rq_list_pop(rqlist)))
 		apple_nvme_ring_locked(q, req);
+	apple_nvme_piggyback_drain_locked(anv, q, &iob, &direct, &reaped);
 	spin_unlock_irq(&anv->lock);
+
+	if (reaped)
+		apple_nvme_piggyback_complete(&iob, &direct);
 }
 
 /*

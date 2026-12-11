@@ -38,7 +38,7 @@ static bool dio_poll_reads = true;
 module_param(dio_poll_reads, bool, 0644);
 MODULE_PARM_DESC(dio_poll_reads, "Enable hybrid polling for sync direct reads");
 
-static bool dio_poll_writes = false;
+static bool dio_poll_writes = true;
 module_param(dio_poll_writes, bool, 0644);
 MODULE_PARM_DESC(dio_poll_writes, "Enable hybrid polling for sync direct writes");
 

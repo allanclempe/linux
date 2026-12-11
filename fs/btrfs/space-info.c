@@ -2,6 +2,7 @@
 
 #include <linux/spinlock.h>
 #include <linux/minmax.h>
+#include <linux/moduleparam.h>
 #include "misc.h"
 #include "ctree.h"
 #include "space-info.h"
@@ -16,6 +17,14 @@
 #include "extent-tree.h"
 #include "zoned.h"
 #include "delayed-inode.h"
+
+static bool alloc_chunk_before_commit = true;
+module_param(alloc_chunk_before_commit, bool, 0644);
+MODULE_PARM_DESC(alloc_chunk_before_commit, "Allow metadata chunk allocation before forcing COMMIT_TRANS when unallocated space is available and pinned bytes are modest");
+
+static unsigned int meta_overcommit_shift = 6;
+module_param(meta_overcommit_shift, uint, 0644);
+MODULE_PARM_DESC(meta_overcommit_shift, "Right-shift divisor for FLUSH_ALL metadata overcommit headroom (default 6, range 2..8)");
 
 /*
  * HOW DOES SPACE RESERVATION WORK
@@ -504,7 +513,7 @@ static u64 calc_available_free_space(const struct btrfs_space_info *space_info,
 	 * too much, let it overcommit up to 1/64th of the space.
 	 */
 	if (flush == BTRFS_RESERVE_FLUSH_ALL || flush == BTRFS_RESERVE_FLUSH_ALL_STEAL)
-		avail >>= 6;
+		avail >>= clamp_t(unsigned int, READ_ONCE(meta_overcommit_shift), 2U, 8U);
 	else
 		avail >>= 1;
 
@@ -1243,7 +1252,10 @@ static void do_async_reclaim_metadata_space(struct btrfs_space_info *space_info)
 		 * commit the transaction.  If nothing has changed the next go
 		 * around then we can force a chunk allocation.
 		 */
-		if (flush_state == ALLOC_CHUNK_FORCE && !commit_cycles)
+		if (flush_state == ALLOC_CHUNK_FORCE && !commit_cycles &&
+		    (!READ_ONCE(alloc_chunk_before_commit) ||
+		     space_info->full ||
+		     space_info->bytes_pinned >= (space_info->total_bytes >> 1)))
 			flush_state++;
 
 		if (flush_state > final_state) {

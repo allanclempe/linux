@@ -166,6 +166,7 @@ struct kcryptd_pcore_worker {
 	struct kthread_worker *worker;
 	unsigned int cpu;
 	unsigned int applied_util_min;
+	bool is_top;
 };
 
 /*
@@ -296,6 +297,22 @@ MODULE_PARM_DESC(pcore_wq, "Dispatch bulk kcryptd work across per-CPU high-prior
 static bool pcore_prefer_idle = true;
 module_param(pcore_prefer_idle, bool, 0644);
 MODULE_PARM_DESC(pcore_prefer_idle, "Prefer idle P-cores when dispatching bulk kcryptd work");
+
+static bool pcore_prefer_top = true;
+module_param(pcore_prefer_top, bool, 0644);
+MODULE_PARM_DESC(pcore_prefer_top, "Prefer highest-capacity idle cores before secondary fast cores");
+
+static bool pcore_small_io = true;
+module_param(pcore_small_io, bool, 0644);
+MODULE_PARM_DESC(pcore_small_io, "Use dedicated fast-core workers for small <=PAGE_SIZE kcryptd work");
+
+static unsigned int inline_small_write_kb = 16;
+module_param(inline_small_write_kb, uint, 0644);
+MODULE_PARM_DESC(inline_small_write_kb, "Encrypt fast_xts writes up to this size in KiB inline in task context (0 disables)");
+
+static unsigned int inline_small_read_kb = 16;
+module_param(inline_small_read_kb, uint, 0644);
+MODULE_PARM_DESC(inline_small_read_kb, "Decrypt fast_xts reads up to this size in KiB inline when outside hardirq (0 disables)");
 
 static unsigned int pcore_util_min = SCHED_CAPACITY_SCALE;
 module_param(pcore_util_min, uint, 0644);
@@ -2445,7 +2462,8 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
 
-	if (io->base_bio->bi_iter.bi_size > PAGE_SIZE) {
+	if (io->base_bio->bi_iter.bi_size > PAGE_SIZE ||
+	    READ_ONCE(pcore_small_io)) {
 		if (READ_ONCE(pcore_wq) && cc->pcore_workers && cc->nr_pcores) {
 			unsigned int nr = cc->nr_pcores;
 			unsigned int cur = raw_smp_processor_id();
@@ -2454,16 +2472,21 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 					     READ_ONCE(remote_cluster_write) :
 					     READ_ONCE(remote_cluster_read);
 			bool prefer_idle = READ_ONCE(pcore_prefer_idle);
+			bool prefer_top = READ_ONCE(pcore_prefer_top);
 			unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
 			int chosen = -1;
-			int fallback_idle = -1;
-			int fallback_any = -1;
-			int fallback_remote = -1;
+			int fb_top_idle = -1;
+			int fb_remote_idle = -1;
+			int fb_idle = -1;
+			int fb_top = -1;
+			int fb_any = -1;
 			unsigned int tries;
 
 			for (tries = 0; tries < nr; tries++) {
 				unsigned int slot = (start + tries) % nr;
-				unsigned int cand = cc->pcore_workers[slot].cpu;
+				struct kcryptd_pcore_worker *cand_w = &cc->pcore_workers[slot];
+				unsigned int cand = cand_w->cpu;
+				bool is_top = cand_w->is_top;
 				bool is_remote;
 				bool is_idle;
 
@@ -2476,24 +2499,34 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 					    topology_cluster_id(cand) != cur_cluster;
 				is_idle = !prefer_idle || idle_cpu(cand);
 
-				if (is_remote && is_idle) {
-					chosen = slot;
-					break;
+				if (is_idle) {
+					if (is_remote && (!prefer_top || is_top)) {
+						chosen = slot;
+						break;
+					}
+					if (prefer_top && is_top && fb_top_idle < 0)
+						fb_top_idle = slot;
+					if (is_remote && fb_remote_idle < 0)
+						fb_remote_idle = slot;
+					if (fb_idle < 0)
+						fb_idle = slot;
 				}
-				if (is_idle && fallback_idle < 0)
-					fallback_idle = slot;
-				if (is_remote && fallback_remote < 0)
-					fallback_remote = slot;
-				if (fallback_any < 0)
-					fallback_any = slot;
+				if (is_top && fb_top < 0)
+					fb_top = slot;
+				if (fb_any < 0)
+					fb_any = slot;
 			}
 			if (chosen < 0) {
-				if (fallback_idle >= 0)
-					chosen = fallback_idle;
-				else if (fallback_any >= 0)
-					chosen = fallback_any;
-				else if (fallback_remote >= 0)
-					chosen = fallback_remote;
+				if (fb_top_idle >= 0)
+					chosen = fb_top_idle;
+				else if (fb_remote_idle >= 0)
+					chosen = fb_remote_idle;
+				else if (fb_idle >= 0)
+					chosen = fb_idle;
+				else if (fb_top >= 0)
+					chosen = fb_top;
+				else if (fb_any >= 0)
+					chosen = fb_any;
 			}
 			if (likely(chosen >= 0)) {
 				struct kcryptd_pcore_worker *w = &cc->pcore_workers[chosen];
@@ -2504,7 +2537,8 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 				return;
 			}
 		}
-		if (cc->bulk_util_min && READ_ONCE(bulk_pcore_hint)) {
+		if (io->base_bio->bi_iter.bi_size > PAGE_SIZE &&
+		    cc->bulk_util_min && READ_ONCE(bulk_pcore_hint)) {
 			INIT_WORK(&io->work, kcryptd_bulk_crypt);
 			queue_work(cc->crypt_queue, &io->work);
 			return;
@@ -2545,6 +2579,18 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
+	if (bio_data_dir(io->base_bio) == WRITE &&
+	    cc->fast_xts && READ_ONCE(fast_xts) &&
+	    !crypt_integrity_aead(cc) &&
+	    in_task() && !irqs_disabled()) {
+		unsigned int max_kb = READ_ONCE(inline_small_write_kb);
+
+		if (max_kb && io->base_bio->bi_iter.bi_size <= (u64)max_kb * SZ_1K) {
+			kcryptd_crypt_write_convert(io);
+			return;
+		}
+	}
+
 	if (bio_data_dir(io->base_bio) == READ &&
 	    READ_ONCE(inline_poll_read) && cc->fast_xts &&
 	    blk_in_bdev_poll()) {
@@ -2554,6 +2600,18 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		if (prev)
 			kcryptd_queue_crypt_now(prev);
 		return;
+	}
+
+	if (bio_data_dir(io->base_bio) == READ &&
+	    cc->fast_xts && READ_ONCE(fast_xts) &&
+	    !crypt_integrity_aead(cc) &&
+	    !in_hardirq() && !irqs_disabled()) {
+		unsigned int max_kb = READ_ONCE(inline_small_read_kb);
+
+		if (max_kb && io->base_bio->bi_iter.bi_size <= (u64)max_kb * SZ_1K) {
+			kcryptd_crypt_read_convert(io);
+			return;
+		}
 	}
 
 	kcryptd_queue_crypt_now(io);
@@ -3542,7 +3600,7 @@ static unsigned int crypt_bulk_util_min(struct crypt_config *cc)
 static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
 				int wq_id)
 {
-	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0, min_cap;
 	unsigned int cpu, count = 0, idx = 0;
 
 	if (test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
@@ -3554,11 +3612,21 @@ static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
 		smallest = min(smallest, cap);
 		largest = max(largest, cap);
 	}
-	if (smallest >= largest)
+	if (!largest)
 		return;
 
+	/*
+	 * Include every high-capacity core (>= 50% of peak capacity). This
+	 * keeps slow efficiency cores excluded on big.LITTLE SoCs while
+	 * admitting all performance/middle + super cores on multi-tier chips
+	 * such as Apple M5 Pro/Max (e.g. cap 754 + 1024).
+	 */
+	min_cap = (smallest < largest) ? max(smallest + 1, largest >> 1) : largest;
+	if (smallest * 2 >= largest)
+		min_cap = smallest;
+
 	for_each_possible_cpu(cpu) {
-		if (arch_scale_cpu_capacity(cpu) > smallest)
+		if (arch_scale_cpu_capacity(cpu) >= min_cap)
 			count++;
 	}
 	if (!count)
@@ -3575,9 +3643,10 @@ static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
 
 		for_each_possible_cpu(cpu) {
 			struct kthread_worker *kw;
+			unsigned long cap = arch_scale_cpu_capacity(cpu);
 			char name[32];
 
-			if (arch_scale_cpu_capacity(cpu) <= smallest)
+			if (cap < min_cap)
 				continue;
 			snprintf(name, sizeof(name), "kcryptd_pc/%u", cpu);
 			kw = kthread_create_worker_on_cpu(cpu, 0, name);
@@ -3594,6 +3663,7 @@ static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
 			cc->pcore_workers[idx].worker = kw;
 			cc->pcore_workers[idx].cpu = cpu;
 			cc->pcore_workers[idx].applied_util_min = util_min;
+			cc->pcore_workers[idx].is_top = (cap == largest);
 			idx++;
 		}
 	}
