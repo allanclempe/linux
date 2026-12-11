@@ -549,6 +549,7 @@ static int apple_nvme_m5_prepare(struct apple_nvme *anv)
 	apple_nvme_disable_queue(&anv->ioq);
 	WRITE_ONCE(anv->m5.phase, APPLE_M5_ANS_PREPARED);
 	mutex_unlock(&anv->disable_lock);
+	apple_nvme_stop_late_cqe_timer(anv);
 	apple_nvme_keep_link_powered(anv);
 	/* SART snapshot comes in supplier suspend_late; last-check validates it. */
 	apple_sleep_coproc_set_ready(anv->dev, true);
@@ -605,6 +606,7 @@ static int apple_nvme_m5_resume(struct apple_nvme *anv)
 
 	if (READ_ONCE(anv->m5.phase) == APPLE_M5_ANS_PREPARED) {
 		apple_sleep_coproc_set_ready(anv->dev, false);
+		apple_nvme_start_late_cqe_timer(anv);
 		/* No SHN, idle or domain change occurred. Controller reset only. */
 		return apple_nvme_m5_unprepare(anv);
 	}
@@ -619,6 +621,7 @@ static int apple_nvme_m5_resume(struct apple_nvme *anv)
 		goto failed;
 	WRITE_ONCE(anv->sleep_restarted, true);
 	mutex_unlock(&anv->disable_lock);
+	apple_nvme_start_late_cqe_timer(anv);
 	return apple_nvme_m5_rebuild(anv, true);
 failed:
 	apple_nvme_m5_fail_locked(anv, ret);

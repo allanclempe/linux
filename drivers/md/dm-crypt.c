@@ -1646,7 +1646,7 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 		arm64_ce_aes_xts_plain64_crypt_segs(tfm, segs, nr_segs,
 						    sector_size, start_iv,
 						    iv_step, encrypt);
-		if (!atomic && in_task())
+		if (!atomic && in_task() && !in_softirq())
 			cond_resched();
 	}
 #else
@@ -1689,7 +1689,7 @@ static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
 		bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
 		bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
 
-		if (!atomic && in_task())
+		if (!atomic && in_task() && !in_softirq())
 			cond_resched();
 	}
 #endif
@@ -2332,13 +2332,15 @@ static void kcryptd_crypt_read_convert(struct dm_crypt_io *io)
 
 	if (io->ctx.aead_recheck) {
 		r = crypt_convert(cc, &io->ctx,
-				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) || !in_task(), true);
+				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) ||
+				  !in_task() || in_softirq(), true);
 	} else {
 		crypt_convert_init(cc, &io->ctx, io->base_bio, io->base_bio,
 				   io->sector);
 
 		r = crypt_convert(cc, &io->ctx,
-				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) || !in_task(), true);
+				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) ||
+				  !in_task() || in_softirq(), true);
 	}
 	/*
 	 * Crypto API backlogged the request, because its queue was full
@@ -2519,7 +2521,7 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 					if (fb_idle < 0)
 						fb_idle = slot;
 				}
-				if (is_top && fb_top < 0)
+				if (prefer_top && is_top && fb_top < 0)
 					fb_top = slot;
 				if (fb_any < 0)
 					fb_any = slot;
@@ -2594,7 +2596,7 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 	if (bio_data_dir(io->base_bio) == WRITE &&
 	    cc->fast_xts && READ_ONCE(fast_xts) &&
 	    !crypt_integrity_aead(cc) &&
-	    in_task() && !irqs_disabled()) {
+	    in_task() && !in_softirq() && !irqs_disabled()) {
 		unsigned int max_kb = READ_ONCE(inline_small_write_kb);
 
 		if ((max_kb && io->base_bio->bi_iter.bi_size <= (u64)max_kb * SZ_1K) ||
@@ -3625,19 +3627,17 @@ static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
 		smallest = min(smallest, cap);
 		largest = max(largest, cap);
 	}
-	if (!largest)
+	if (smallest >= largest)
 		return;
 
 	/*
 	 * Include every high-capacity core (>= 2/3 of peak capacity). This
-	 * keeps efficiency cores excluded on big.LITTLE SoCs (e.g. Apple M2
-	 * E-cores at cap 522/1024) while admitting all middle + super cores
-	 * on multi-tier performance chips such as Apple M5 Pro/Max (cap 754
-	 * + 1024).
+	 * keeps efficiency cores excluded on big.LITTLE SoCs once cpufreq has
+	 * normalized capacities (e.g. Apple M2 E-cores at cap 522/1024) while
+	 * admitting all middle + super cores on multi-tier performance chips
+	 * such as Apple M5 Pro/Max (cap 754 + 1024).
 	 */
 	min_cap = DIV_ROUND_UP(largest * 2, 3);
-	if (smallest < largest && smallest * 3 < largest * 2)
-		min_cap = max(min_cap, smallest + 1);
 
 	for_each_possible_cpu(cpu) {
 		if (arch_scale_cpu_capacity(cpu) >= min_cap)

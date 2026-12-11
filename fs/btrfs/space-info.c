@@ -467,7 +467,8 @@ static u64 calc_effective_data_chunk_size(const struct btrfs_fs_info *fs_info)
 }
 
 static u64 calc_available_free_space(const struct btrfs_space_info *space_info,
-				     enum btrfs_reserve_flush_enum flush)
+				     enum btrfs_reserve_flush_enum flush,
+				     bool allow_wide_overcommit)
 {
 	struct btrfs_fs_info *fs_info = space_info->fs_info;
 	bool has_per_profile;
@@ -521,14 +522,20 @@ static u64 calc_available_free_space(const struct btrfs_space_info *space_info,
 	 * too much, let it overcommit up to 1/64th of the space.
 	 */
 	if (flush == BTRFS_RESERVE_FLUSH_ALL || flush == BTRFS_RESERVE_FLUSH_ALL_STEAL) {
-		unsigned int shift = clamp_t(unsigned int,
-					     READ_ONCE(meta_overcommit_shift), 1U, 6U);
-		u64 max_oc = (u64)READ_ONCE(meta_overcommit_max_mb) * SZ_1M;
 		u64 stock = avail >> 6;
 
-		avail >>= shift;
-		if (max_oc && avail > max(stock, max_oc))
-			avail = max(stock, max_oc);
+		if (allow_wide_overcommit) {
+			unsigned int shift = clamp_t(unsigned int,
+						     READ_ONCE(meta_overcommit_shift),
+						     1U, 6U);
+			u64 max_oc = (u64)READ_ONCE(meta_overcommit_max_mb) * SZ_1M;
+
+			avail >>= shift;
+			if (max_oc && avail > max(stock, max_oc))
+				avail = max(stock, max_oc);
+		} else {
+			avail = stock;
+		}
 	} else {
 		avail >>= 1;
 	}
@@ -550,7 +557,7 @@ static inline bool check_can_overcommit(const struct btrfs_space_info *space_inf
 					u64 space_info_used_bytes, u64 bytes,
 					enum btrfs_reserve_flush_enum flush)
 {
-	const u64 avail = calc_available_free_space(space_info, flush);
+	const u64 avail = calc_available_free_space(space_info, flush, true);
 
 	return (space_info_used_bytes + bytes < space_info->total_bytes + avail);
 }
@@ -992,7 +999,7 @@ static u64 btrfs_calc_reclaim_metadata_size(const struct btrfs_space_info *space
 
 	lockdep_assert_held(&space_info->lock);
 
-	avail = calc_available_free_space(space_info, BTRFS_RESERVE_FLUSH_ALL);
+	avail = calc_available_free_space(space_info, BTRFS_RESERVE_FLUSH_ALL, true);
 	used = btrfs_space_info_used(space_info, true);
 
 	/*
@@ -1074,7 +1081,7 @@ static bool need_preemptive_reclaim(const struct btrfs_space_info *space_info)
 	 * much delalloc we need for the background flusher to kick in.
 	 */
 
-	thresh = calc_available_free_space(space_info, BTRFS_RESERVE_FLUSH_ALL);
+	thresh = calc_available_free_space(space_info, BTRFS_RESERVE_FLUSH_ALL, false);
 	used = space_info->bytes_used + space_info->bytes_reserved +
 	       space_info->bytes_readonly + global_rsv_size;
 	if (used < space_info->total_bytes)

@@ -491,11 +491,9 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 
 	if (bbio->csum_owner) {
 		struct btrfs_bio *owner = bbio->csum_owner;
-		int state;
+		int state = atomic_read_acquire(&owner->csum_state);
 
-		while ((state = atomic_read_acquire(&owner->csum_state)) == 0)
-			cond_resched();
-		if (unlikely(state < 0))
+		if (unlikely(state <= 0))
 			return false;
 		csum_base = owner->csum ? owner->csum + bbio->csum_offset : NULL;
 	}
@@ -560,13 +558,13 @@ static void btrfs_simple_end_io(struct bio *bio)
 		btrfs_log_dev_io_error(bio, dev);
 	else if (is_data_bbio(bbio)) {
 		if (bio_op(bio) == REQ_OP_READ &&
-		    in_task() && !irqs_disabled() &&
+		    in_task() && !in_softirq() && !irqs_disabled() &&
 		    READ_ONCE(inline_read_endio) &&
 		    btrfs_try_inline_read_endio(bbio))
 			return;
 		if (bio_op(bio) == REQ_OP_WRITE &&
 		    bbio->sync_direct_write && !bio_is_zone_append(bio)) {
-			if (in_task() && !irqs_disabled() &&
+			if (in_task() && !in_softirq() && !irqs_disabled() &&
 			    READ_ONCE(inline_write_endio)) {
 				btrfs_bio_end_io(bbio, BLK_STS_OK);
 				return;
