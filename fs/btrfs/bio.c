@@ -19,7 +19,7 @@
 #include "file-item.h"
 #include "raid-stripe-tree.h"
 
-static unsigned int verify_read_part_kb = 112;
+static unsigned int verify_read_part_kb = 128;
 module_param(verify_read_part_kb, uint, 0644);
 MODULE_PARM_DESC(verify_read_part_kb, "Split verified data reads into chunks of this size in KiB (0 disables)");
 
@@ -31,7 +31,7 @@ static bool defer_read_csum = true;
 module_param(defer_read_csum, bool, 0644);
 MODULE_PARM_DESC(defer_read_csum, "Overlap direct read checksum tree lookup with NVMe media read");
 
-static bool verify_read_nomerge = false;
+static bool verify_read_nomerge = true;
 module_param(verify_read_nomerge, bool, 0644);
 MODULE_PARM_DESC(verify_read_nomerge, "Mark split verified data reads REQ_NOMERGE");
 
@@ -47,7 +47,7 @@ static bool inline_write_softirq = true;
 module_param(inline_write_softirq, bool, 0644);
 MODULE_PARM_DESC(inline_write_softirq, "Finish unsplit sync direct data writes inline in softirq context");
 
-static unsigned int async_csum_min_kb = 256;
+static unsigned int async_csum_min_kb = 128;
 module_param(async_csum_min_kb, uint, 0644);
 MODULE_PARM_DESC(async_csum_min_kb, "Minimum write bio size in KiB for async checksum calculation");
 
@@ -1003,10 +1003,12 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		map_length = btrfs_append_map_length(bbio, map_length);
 	{
 		unsigned int part_kb = READ_ONCE(verify_read_part_kb);
+		unsigned int tail_kb = READ_ONCE(verify_read_tail_kb);
 		u64 part_bytes = round_down((u64)part_kb * SZ_1K, fs_info->sectorsize);
-		u64 tail_bytes = max_t(u64, part_bytes,
-				       round_down((u64)READ_ONCE(verify_read_tail_kb) * SZ_1K,
-						  fs_info->sectorsize));
+		u64 tail_bytes = tail_kb ?
+			max_t(u64, fs_info->sectorsize,
+			      round_down((u64)tail_kb * SZ_1K, fs_info->sectorsize)) :
+			part_bytes;
 
 		/*
 		 * Fast path for single-stripe contiguous verified reads: do one
@@ -1050,10 +1052,12 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 
 			while (bbio->bio.bi_iter.bi_size > tail_bytes) {
 				struct btrfs_bio *split;
-				size_t slice_csum = (part_bytes >> fs_info->sectorsize_bits) *
+				u64 chunk = min(part_bytes,
+						bbio->bio.bi_iter.bi_size - tail_bytes);
+				size_t slice_csum = (chunk >> fs_info->sectorsize_bits) *
 						    fs_info->csum_size;
 
-				split = btrfs_split_bio(fs_info, bbio, part_bytes);
+				split = btrfs_split_bio(fs_info, bbio, chunk);
 				if (IS_ERR(split))
 					break;
 				if (defer) {
@@ -1066,7 +1070,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 						split->csum = kmalloc(slice_csum, GFP_NOFS);
 						if (!split->csum) {
 							btrfs_bio_end_io(split, BLK_STS_RESOURCE);
-							smap.physical += part_bytes;
+							smap.physical += chunk;
 							csum_off += slice_csum;
 							break;
 						}
@@ -1078,7 +1082,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 					split->bio.bi_opf |= REQ_NOMERGE;
 				btrfs_bio_counter_inc_blocked(fs_info);
 				btrfs_submit_bio(&split->bio, NULL, &smap, mirror_num);
-				smap.physical += part_bytes;
+				smap.physical += chunk;
 				csum_off += slice_csum;
 			}
 

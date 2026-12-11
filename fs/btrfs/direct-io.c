@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/blk-bdev-poll.h>
 #include <linux/fsverity.h>
 #include <linux/iomap.h>
 #include <linux/moduleparam.h>
@@ -17,6 +18,10 @@
 static unsigned int pipeline_write_kb = 256;
 module_param(pipeline_write_kb, uint, 0644);
 MODULE_PARM_DESC(pipeline_write_kb, "Chunk size in KiB for pipelined bounced direct writes (0 disables)");
+
+static bool pipeline_write_nomerge = true;
+module_param(pipeline_write_nomerge, bool, 0644);
+MODULE_PARM_DESC(pipeline_write_nomerge, "Mark pipelined bounced direct writes REQ_NOMERGE");
 
 static unsigned int dio_poll_min_kb = 64;
 module_param(dio_poll_min_kb, uint, 0644);
@@ -38,7 +43,7 @@ static bool dio_poll_reads = true;
 module_param(dio_poll_reads, bool, 0644);
 MODULE_PARM_DESC(dio_poll_reads, "Enable hybrid polling for sync direct reads");
 
-static bool dio_poll_writes = false;
+static bool dio_poll_writes = true;
 module_param(dio_poll_writes, bool, 0644);
 MODULE_PARM_DESC(dio_poll_writes, "Enable hybrid polling for sync direct writes");
 
@@ -904,8 +909,20 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 	 */
 	if (iter->flags & IOMAP_WRITE) {
 		if (dio_data->shared_ordered) {
+			bool is_last = (file_offset + dip->bytes ==
+					dio_data->ordered->file_offset +
+					dio_data->ordered->num_bytes);
+
 			refcount_inc(&dio_data->ordered->refs);
 			bbio->ordered = dio_data->ordered;
+			if (READ_ONCE(pipeline_write_nomerge))
+				bio->bi_opf |= REQ_NOMERGE;
+			if (is_last) {
+				blk_crypt_inline_write_begin();
+				btrfs_submit_bbio(bbio, 0);
+				blk_crypt_inline_write_end();
+				return;
+			}
 		} else {
 			int ret;
 

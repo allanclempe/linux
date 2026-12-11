@@ -18,9 +18,12 @@ struct blk_dm_poller_ops {
 
 void blk_register_dm_poller(const struct blk_dm_poller_ops *ops);
 void blk_unregister_dm_poller(const struct blk_dm_poller_ops *ops);
-void blk_register_crypt_poll_flush(void (*fn)(void));
-void blk_unregister_crypt_poll_flush(void (*fn)(void));
+void blk_register_crypt_poll_flush(void (*fn)(bool inline_now));
+void blk_unregister_crypt_poll_flush(void (*fn)(bool inline_now));
 bool blk_in_bdev_poll(void);
+void blk_crypt_inline_write_begin(void);
+void blk_crypt_inline_write_end(void);
+bool blk_crypt_should_inline_write(void);
 bool blk_bdev_can_poll_direct(struct block_device *bdev);
 int blk_bdev_poll_once(struct block_device *bdev);
 void blk_bdev_poll_wait(struct block_device *bdev,

@@ -2,6 +2,7 @@
 
 #include <linux/spinlock.h>
 #include <linux/minmax.h>
+#include <linux/moduleparam.h>
 #include "misc.h"
 #include "ctree.h"
 #include "space-info.h"
@@ -16,6 +17,22 @@
 #include "extent-tree.h"
 #include "zoned.h"
 #include "delayed-inode.h"
+
+static bool alloc_chunk_before_commit = true;
+module_param(alloc_chunk_before_commit, bool, 0644);
+MODULE_PARM_DESC(alloc_chunk_before_commit, "Allow metadata chunk allocation before forcing COMMIT_TRANS when unallocated space is available and pinned bytes are modest");
+
+static unsigned int max_meta_alloc_mb = 2048;
+module_param(max_meta_alloc_mb, uint, 0644);
+MODULE_PARM_DESC(max_meta_alloc_mb, "Maximum metadata space_info total_bytes in MiB for pre-commit chunk allocation");
+
+static unsigned int meta_overcommit_shift = 2;
+module_param(meta_overcommit_shift, uint, 0644);
+MODULE_PARM_DESC(meta_overcommit_shift, "Right-shift divisor for FLUSH_ALL metadata overcommit headroom (default 2, range 1..6)");
+
+static unsigned int meta_overcommit_max_mb = 6144;
+module_param(meta_overcommit_max_mb, uint, 0644);
+MODULE_PARM_DESC(meta_overcommit_max_mb, "Upper cap in MiB for widened FLUSH_ALL metadata overcommit headroom (0 disables cap)");
 
 /*
  * HOW DOES SPACE RESERVATION WORK
@@ -503,10 +520,18 @@ static u64 calc_available_free_space(const struct btrfs_space_info *space_info,
 	 * 1/2th of the space. If we can flush, don't let us overcommit
 	 * too much, let it overcommit up to 1/64th of the space.
 	 */
-	if (flush == BTRFS_RESERVE_FLUSH_ALL || flush == BTRFS_RESERVE_FLUSH_ALL_STEAL)
-		avail >>= 6;
-	else
+	if (flush == BTRFS_RESERVE_FLUSH_ALL || flush == BTRFS_RESERVE_FLUSH_ALL_STEAL) {
+		unsigned int shift = clamp_t(unsigned int,
+					     READ_ONCE(meta_overcommit_shift), 1U, 6U);
+		u64 max_oc = (u64)READ_ONCE(meta_overcommit_max_mb) * SZ_1M;
+		u64 stock = avail >> 6;
+
+		avail >>= shift;
+		if (max_oc && avail > max(stock, max_oc))
+			avail = max(stock, max_oc);
+	} else {
 		avail >>= 1;
+	}
 
 	/*
 	 * On the zoned mode, we always allocate one zone as one chunk.
@@ -1243,8 +1268,17 @@ static void do_async_reclaim_metadata_space(struct btrfs_space_info *space_info)
 		 * commit the transaction.  If nothing has changed the next go
 		 * around then we can force a chunk allocation.
 		 */
-		if (flush_state == ALLOC_CHUNK_FORCE && !commit_cycles)
-			flush_state++;
+		if (flush_state == ALLOC_CHUNK_FORCE && !commit_cycles) {
+			u64 max_meta = min_t(u64,
+				(u64)READ_ONCE(max_meta_alloc_mb) * SZ_1M,
+				btrfs_super_total_bytes(fs_info->super_copy) >> 4);
+
+			if (!READ_ONCE(alloc_chunk_before_commit) ||
+			    space_info->full ||
+			    space_info->total_bytes >= max_meta ||
+			    space_info->bytes_pinned >= (space_info->total_bytes >> 1))
+				flush_state++;
+		}
 
 		if (flush_state > final_state) {
 			commit_cycles++;
