@@ -3629,14 +3629,15 @@ static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
 		return;
 
 	/*
-	 * Include every high-capacity core (>= 50% of peak capacity). This
-	 * keeps slow efficiency cores excluded on big.LITTLE SoCs while
-	 * admitting all performance/middle + super cores on multi-tier chips
-	 * such as Apple M5 Pro/Max (e.g. cap 754 + 1024).
+	 * Include every high-capacity core (>= 2/3 of peak capacity). This
+	 * keeps efficiency cores excluded on big.LITTLE SoCs (e.g. Apple M2
+	 * E-cores at cap 522/1024) while admitting all middle + super cores
+	 * on multi-tier performance chips such as Apple M5 Pro/Max (cap 754
+	 * + 1024).
 	 */
-	min_cap = (smallest < largest) ? max(smallest + 1, largest >> 1) : largest;
-	if (smallest * 2 >= largest)
-		min_cap = smallest;
+	min_cap = DIV_ROUND_UP(largest * 2, 3);
+	if (smallest < largest && smallest * 3 < largest * 2)
+		min_cap = max(min_cap, smallest + 1);
 
 	for_each_possible_cpu(cpu) {
 		if (arch_scale_cpu_capacity(cpu) >= min_cap)
