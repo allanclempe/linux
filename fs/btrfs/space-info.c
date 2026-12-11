@@ -22,9 +22,13 @@ static bool alloc_chunk_before_commit = true;
 module_param(alloc_chunk_before_commit, bool, 0644);
 MODULE_PARM_DESC(alloc_chunk_before_commit, "Allow metadata chunk allocation before forcing COMMIT_TRANS when unallocated space is available and pinned bytes are modest");
 
-static unsigned int max_meta_alloc_mb = 3072;
+static unsigned int max_meta_alloc_mb = 2048;
 module_param(max_meta_alloc_mb, uint, 0644);
 MODULE_PARM_DESC(max_meta_alloc_mb, "Maximum metadata space_info total_bytes in MiB for pre-commit chunk allocation");
+
+static unsigned int meta_overcommit_shift = 2;
+module_param(meta_overcommit_shift, uint, 0644);
+MODULE_PARM_DESC(meta_overcommit_shift, "Right-shift divisor for FLUSH_ALL metadata overcommit headroom (default 2, range 1..6)");
 
 /*
  * HOW DOES SPACE RESERVATION WORK
@@ -513,7 +517,7 @@ static u64 calc_available_free_space(const struct btrfs_space_info *space_info,
 	 * too much, let it overcommit up to 1/64th of the space.
 	 */
 	if (flush == BTRFS_RESERVE_FLUSH_ALL || flush == BTRFS_RESERVE_FLUSH_ALL_STEAL)
-		avail >>= 6;
+		avail >>= clamp_t(unsigned int, READ_ONCE(meta_overcommit_shift), 1U, 6U);
 	else
 		avail >>= 1;
 

@@ -23,7 +23,7 @@ static unsigned int verify_read_part_kb = 128;
 module_param(verify_read_part_kb, uint, 0644);
 MODULE_PARM_DESC(verify_read_part_kb, "Split verified data reads into chunks of this size in KiB (0 disables)");
 
-static unsigned int verify_read_tail_kb = 64;
+static unsigned int verify_read_tail_kb = 128;
 module_param(verify_read_tail_kb, uint, 0644);
 MODULE_PARM_DESC(verify_read_tail_kb, "Maximum size in KiB of the final inline tail chunk for split verified reads");
 
@@ -47,7 +47,7 @@ static bool inline_write_softirq = true;
 module_param(inline_write_softirq, bool, 0644);
 MODULE_PARM_DESC(inline_write_softirq, "Finish unsplit sync direct data writes inline in softirq context");
 
-static unsigned int async_csum_min_kb = 64;
+static unsigned int async_csum_min_kb = 128;
 module_param(async_csum_min_kb, uint, 0644);
 MODULE_PARM_DESC(async_csum_min_kb, "Minimum write bio size in KiB for async checksum calculation");
 
