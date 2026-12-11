@@ -336,7 +336,7 @@ SYM_FUNC_START(ce_aes_xts_encrypt_pretw)
 	eor		v5.16b, v5.16b, v13.16b
 	eor		v6.16b, v6.16b, v14.16b
 	eor		v7.16b, v7.16b, v15.16b
-	bl		aes_encrypt_block8x
+	do_block_8x	e, w3
 	eor		v0.16b, v0.16b, v8.16b
 	eor		v1.16b, v1.16b, v9.16b
 	eor		v2.16b, v2.16b, v10.16b
@@ -389,7 +389,7 @@ SYM_FUNC_START(ce_aes_xts_decrypt_pretw)
 	eor		v5.16b, v5.16b, v13.16b
 	eor		v6.16b, v6.16b, v14.16b
 	eor		v7.16b, v7.16b, v15.16b
-	bl		aes_decrypt_block8x
+	do_block_8x	d, w3
 	eor		v0.16b, v0.16b, v8.16b
 	eor		v1.16b, v1.16b, v9.16b
 	eor		v2.16b, v2.16b, v10.16b

@@ -1144,6 +1144,93 @@ int blk_bdev_poll_once(struct block_device *bdev)
 }
 EXPORT_SYMBOL_GPL(blk_bdev_poll_once);
 
+void blk_bdev_poll_wait(struct block_device *bdev,
+			struct task_struct *const *waiter,
+			ktime_t deadline)
+{
+	struct request_queue *q;
+	unsigned int spins = 0;
+
+	if (!bdev)
+		return;
+	q = bdev_get_queue(bdev);
+	if (!q)
+		return;
+
+	if (!queue_is_mq(q)) {
+		const struct blk_dm_poller_ops *ops = READ_ONCE(blk_dm_poller);
+
+		if (ops && ops->poll_wait) {
+			ops->poll_wait(bdev, waiter, deadline);
+			return;
+		}
+		while (READ_ONCE(*waiter) && !need_resched()) {
+			if (!blk_bdev_poll_once(bdev)) {
+				cpu_relax();
+				if ((++spins & 15) == 0 &&
+				    !ktime_before(ktime_get(), deadline))
+					break;
+			} else {
+				spins = 0;
+			}
+		}
+		return;
+	}
+
+	{
+		struct blk_mq_tag_set *set = q->tag_set;
+		unsigned int qoff, nq, i;
+
+		if (!set || set->nr_maps <= HCTX_TYPE_POLL ||
+		    !q->mq_ops || !q->mq_ops->poll)
+			return;
+		nq = set->map[HCTX_TYPE_POLL].nr_queues;
+		if (!nq)
+			return;
+		if (!percpu_ref_tryget(&q->q_usage_counter))
+			return;
+
+		qoff = set->map[HCTX_TYPE_POLL].queue_offset;
+		migrate_disable();
+		while (READ_ONCE(*waiter) && !need_resched()) {
+			DEFINE_IO_COMP_BATCH(iob);
+			int found = 0;
+
+			for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
+				struct blk_mq_hw_ctx *hctx = q->queue_hw_ctx[qoff + i];
+
+				if (hctx)
+					found += q->mq_ops->poll(hctx, &iob);
+			}
+			if (found) {
+				if (!rq_list_empty(&iob.req_list)) {
+					unsigned int depth =
+						raw_cpu_inc_return(blk_bdev_poll_depth);
+
+					iob.complete(&iob);
+					raw_cpu_dec(blk_bdev_poll_depth);
+					if (depth == 1) {
+						void (*flush)(void) =
+							READ_ONCE(blk_crypt_poll_flush_fn);
+
+						if (flush)
+							flush();
+					}
+				}
+				spins = 0;
+			} else {
+				cpu_relax();
+				if ((++spins & 31) == 0 &&
+				    !ktime_before(ktime_get(), deadline))
+					break;
+			}
+		}
+		migrate_enable();
+		blk_queue_exit(q);
+	}
+}
+EXPORT_SYMBOL_GPL(blk_bdev_poll_wait);
+
 /*
  * Helper to implement file_operations.iopoll.  Requires the bio to be stored
  * in iocb->private, and cleared before freeing the bio.

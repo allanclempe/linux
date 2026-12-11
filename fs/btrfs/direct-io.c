@@ -51,6 +51,7 @@ struct btrfs_dio_data {
 	bool updated_isize;
 	bool sync_direct_read;
 	bool sync_direct_write;
+	struct btrfs_bio *deferred_csum_bbio;
 };
 
 struct btrfs_dio_private {
@@ -525,10 +526,12 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 	{
 		bool sync_read = dio_data->sync_direct_read;
 		bool sync_write = dio_data->sync_direct_write;
+		struct btrfs_bio *deferred_csum = dio_data->deferred_csum_bbio;
 
 		memset(dio_data, 0, sizeof(*dio_data));
 		dio_data->sync_direct_read = sync_read;
 		dio_data->sync_direct_write = sync_write;
+		dio_data->deferred_csum_bbio = deferred_csum;
 	}
 
 	/*
@@ -884,6 +887,8 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 		       btrfs_dio_end_io, bio->bi_private);
 	bbio->sync_direct_read = dio_data->sync_direct_read;
 	bbio->sync_direct_write = dio_data->sync_direct_write;
+	if (dio_data->sync_direct_read && !dio_data->deferred_csum_bbio)
+		bbio->deferred_csum_slot = &dio_data->deferred_csum_bbio;
 
 	dip->file_offset = file_offset;
 	dip->bytes = bio->bi_iter.bi_size;
@@ -918,6 +923,18 @@ static DEFINE_IOMAP_ITER_NEXT_END(btrfs_dio_iomap_next, btrfs_dio_iomap_begin,
 static const struct iomap_ops btrfs_dio_iomap_ops = {
 	.iomap_next             = btrfs_dio_iomap_next,
 };
+
+static void btrfs_dio_after_submit(const struct kiocb *iocb, void *private)
+{
+	struct btrfs_dio_data *data = private;
+	struct btrfs_bio *bbio;
+
+	if (!data || !data->deferred_csum_bbio)
+		return;
+	bbio = data->deferred_csum_bbio;
+	data->deferred_csum_bbio = NULL;
+	btrfs_finish_deferred_read_csum(bbio);
+}
 
 static size_t btrfs_pipeline_write_size(const struct iomap_iter *iter)
 {
@@ -958,6 +975,7 @@ static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
 
 static const struct iomap_dio_ops btrfs_dio_ops = {
 	.pipeline_write_size	= btrfs_pipeline_write_size,
+	.after_submit		= btrfs_dio_after_submit,
 	.poll_cfg		= btrfs_dio_poll_cfg,
 	.submit_io		= btrfs_dio_submit_io,
 	.bio_set		= &btrfs_dio_bioset,

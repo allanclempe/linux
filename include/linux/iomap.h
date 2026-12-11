@@ -627,6 +627,7 @@ struct iomap_dio_poll_cfg {
 
 struct iomap_dio_ops {
 	size_t (*pipeline_write_size)(const struct iomap_iter *iter);
+	void (*after_submit)(const struct kiocb *iocb, void *private);
 	bool (*poll_cfg)(const struct kiocb *iocb, size_t size, bool is_write,
 			 struct iomap_dio_poll_cfg *cfg);
 	int (*end_io)(struct kiocb *iocb, ssize_t size, int error,

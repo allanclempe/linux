@@ -842,6 +842,9 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 
 	blk_finish_plug(&plug);
 
+	if (dops && dops->after_submit)
+		dops->after_submit(iocb, private);
+
 	/*
 	 * We only report that we've read data up to i_size.
 	 * Revert iter to a state corresponding to that as some callers (such
@@ -920,19 +923,8 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 					__set_current_state(TASK_RUNNING);
 				}
 
-				unsigned int spins = 0;
-
-				while (READ_ONCE(dio->submit.waiter) &&
-				       !need_resched()) {
-					if (!blk_bdev_poll_once(pcfg.bdev)) {
-						cpu_relax();
-						if ((++spins & 15) == 0 &&
-						    !ktime_before(ktime_get(), deadline))
-							break;
-					} else {
-						spins = 0;
-					}
-				}
+				blk_bdev_poll_wait(pcfg.bdev, &dio->submit.waiter,
+						   deadline);
 			}
 		}
 

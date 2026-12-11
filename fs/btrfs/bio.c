@@ -27,6 +27,10 @@ static unsigned int verify_read_tail_kb = 128;
 module_param(verify_read_tail_kb, uint, 0644);
 MODULE_PARM_DESC(verify_read_tail_kb, "Maximum size in KiB of the final inline tail chunk for split verified reads");
 
+static bool defer_read_csum = true;
+module_param(defer_read_csum, bool, 0644);
+MODULE_PARM_DESC(defer_read_csum, "Overlap direct read checksum tree lookup with NVMe media read");
+
 static bool verify_read_nomerge = false;
 module_param(verify_read_nomerge, bool, 0644);
 MODULE_PARM_DESC(verify_read_nomerge, "Mark split verified data reads REQ_NOMERGE");
@@ -174,6 +178,13 @@ void btrfs_bio_end_io(struct btrfs_bio *bbio, blk_status_t status)
 		 */
 		bbio->bio.bi_status = READ_ONCE(bbio->status);
 
+		if (bio_op(&bbio->bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+		    bbio->csum_owner == bbio && bbio->csum &&
+		    bbio->csum != bbio->csum_inline) {
+			kvfree(bbio->csum);
+			bbio->csum = NULL;
+		}
+
 		if (bbio_has_ordered_extent(bbio)) {
 			struct btrfs_ordered_extent *ordered = bbio->ordered;
 
@@ -182,6 +193,25 @@ void btrfs_bio_end_io(struct btrfs_bio *bbio, blk_status_t status)
 		} else {
 			bbio->end_io(bbio);
 		}
+	}
+}
+
+void btrfs_finish_deferred_read_csum(struct btrfs_bio *bbio)
+{
+	int ret;
+
+	ret = btrfs_lookup_bio_sums_range(bbio, bbio->csum_logical,
+					  bbio->csum_len);
+	atomic_set_release(&bbio->csum_state, ret ? -1 : 1);
+	if (unlikely(ret))
+		cmpxchg(&bbio->status, BLK_STS_OK, errno_to_blk_status(ret));
+	if (atomic_dec_and_test(&bbio->pending_ios)) {
+		bbio->bio.bi_status = READ_ONCE(bbio->status);
+		if (bbio->csum && bbio->csum != bbio->csum_inline) {
+			kvfree(bbio->csum);
+			bbio->csum = NULL;
+		}
+		bbio->end_io(bbio);
 	}
 }
 
@@ -362,6 +392,19 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
 	/* Clear the I/O error. A failed repair will reset it. */
 	bbio->bio.bi_status = BLK_STS_OK;
 
+	if (bbio->csum_owner) {
+		struct btrfs_bio *owner = bbio->csum_owner;
+		int state;
+
+		while ((state = atomic_read_acquire(&owner->csum_state)) == 0)
+			cond_resched();
+		if (unlikely(state < 0))
+			status = BLK_STS_IOERR;
+		else
+			bbio->csum = owner->csum ?
+				owner->csum + bbio->csum_offset : NULL;
+	}
+
 	btrfs_bio_for_each_block(paddr, &bbio->bio, iter, step) {
 		paddrs[(offset / step) % nr_steps] = paddr;
 		offset += step;
@@ -373,7 +416,7 @@ static void btrfs_check_read_bio(struct btrfs_bio *bbio, struct btrfs_device *de
 							 paddrs, fbio);
 		}
 	}
-	if (bbio->csum != bbio->csum_inline)
+	if (!bbio->csum_owner && bbio->csum && bbio->csum != bbio->csum_inline)
 		kvfree(bbio->csum);
 
 	if (fbio)
@@ -440,15 +483,28 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 	phys_addr_t paddr;
 	u32 offset = 0;
 
+	const u8 *csum_base = bbio->csum;
+
 	if (bbio->bio.bi_pool == &btrfs_repair_bioset ||
 	    btrfs_is_data_reloc_root(inode->root))
 		return false;
 
-	if (bbio->csum) {
+	if (bbio->csum_owner) {
+		struct btrfs_bio *owner = bbio->csum_owner;
+		int state;
+
+		while ((state = atomic_read_acquire(&owner->csum_state)) == 0)
+			cond_resched();
+		if (unlikely(state < 0))
+			return false;
+		csum_base = owner->csum ? owner->csum + bbio->csum_offset : NULL;
+	}
+
+	if (csum_base) {
 		if (!IS_ENABLED(CONFIG_HIGHMEM) &&
 		    fs_info->csum_type == BTRFS_CSUM_TYPE_CRC32 &&
 		    sectorsize <= PAGE_SIZE) {
-			const u8 *expected = bbio->csum;
+			const u8 *expected = csum_base;
 			struct bio_vec bvec;
 
 			bio_for_each_bvec(bvec, &bbio->bio, iter) {
@@ -474,7 +530,7 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 
 				if (IS_ALIGNED(offset, sectorsize)) {
 					u8 csum[BTRFS_CSUM_SIZE];
-					const u8 *expected = bbio->csum +
+					const u8 *expected = csum_base +
 						((offset - sectorsize) >> fs_info->sectorsize_bits) *
 						fs_info->csum_size;
 
@@ -484,7 +540,7 @@ static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
 				}
 			}
 		}
-		if (bbio->csum != bbio->csum_inline)
+		if (!bbio->csum_owner && bbio->csum && bbio->csum != bbio->csum_inline)
 			kvfree(bbio->csum);
 	}
 
@@ -964,17 +1020,33 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		    btrfs_read_needs_verify(bbio)) {
 			bool nomerge = bbio->sync_direct_read &&
 				       READ_ONCE(verify_read_nomerge);
-			u8 *all_csum;
+			bool defer = READ_ONCE(defer_read_csum) &&
+				     bbio->sync_direct_read &&
+				     bbio->deferred_csum_slot &&
+				     !*bbio->deferred_csum_slot &&
+				     !btrfs_is_data_reloc_root(inode->root);
+			u8 *all_csum = NULL;
 			size_t csum_off = 0;
 
 			bbio->saved_iter = bio->bi_iter;
-			ret = btrfs_lookup_bio_sums(bbio);
-			status = errno_to_blk_status(ret);
-			if (status)
-				goto fail;
+			if (defer) {
+				*bbio->deferred_csum_slot = bbio;
+				bbio->deferred_csum_slot = NULL;
+				bbio->csum = NULL;
+				bbio->csum_owner = bbio;
+				bbio->csum_logical = logical;
+				bbio->csum_len = length;
+				atomic_set(&bbio->csum_state, 0);
+				atomic_inc(&bbio->pending_ios);
+			} else {
+				ret = btrfs_lookup_bio_sums(bbio);
+				status = errno_to_blk_status(ret);
+				if (status)
+					goto fail;
 
-			all_csum = bbio->csum;
-			bbio->csum = NULL;
+				all_csum = bbio->csum;
+				bbio->csum = NULL;
+			}
 
 			while (bbio->bio.bi_iter.bi_size > tail_bytes) {
 				struct btrfs_bio *split;
@@ -984,7 +1056,10 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 				split = btrfs_split_bio(fs_info, bbio, part_bytes);
 				if (IS_ERR(split))
 					break;
-				if (all_csum) {
+				if (defer) {
+					split->csum_owner = bbio;
+					split->csum_offset = csum_off;
+				} else if (all_csum) {
 					if (slice_csum <= BTRFS_BIO_INLINE_CSUM_SIZE) {
 						split->csum = split->csum_inline;
 					} else {
@@ -1007,7 +1082,9 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 				csum_off += slice_csum;
 			}
 
-			if (all_csum) {
+			if (defer) {
+				bbio->csum_offset = csum_off;
+			} else if (all_csum) {
 				size_t rem_csum = (bbio->bio.bi_iter.bi_size >>
 						   fs_info->sectorsize_bits) *
 						  fs_info->csum_size;

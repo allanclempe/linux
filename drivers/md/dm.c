@@ -316,9 +316,57 @@ static int dm_poll_bdev_once(struct block_device *bdev)
 	return ret;
 }
 
+static void dm_poll_bdev_wait(struct block_device *bdev,
+			      struct task_struct *const *waiter,
+			      ktime_t deadline)
+{
+	struct mapped_device *md;
+	struct dm_table *map;
+	struct dm_dev_internal *dd;
+	struct block_device *single = NULL;
+	unsigned int nr_devs = 0;
+	int srcu_idx;
+
+	if (bdev->bd_disk->fops != &dm_blk_dops)
+		return;
+	md = bdev->bd_disk->private_data;
+	if (!md)
+		return;
+	map = dm_get_live_table(md, &srcu_idx);
+	if (map) {
+		list_for_each_entry(dd, dm_table_get_devices(map), list) {
+			single = dd->dm_dev->bdev;
+			if (++nr_devs > 1)
+				break;
+		}
+		if (nr_devs == 1 && single) {
+			blk_bdev_poll_wait(single, waiter, deadline);
+		} else if (nr_devs > 1) {
+			unsigned int spins = 0;
+
+			while (READ_ONCE(*waiter) && !need_resched()) {
+				int ret = 0;
+
+				list_for_each_entry(dd, dm_table_get_devices(map), list)
+					ret += blk_bdev_poll_once(dd->dm_dev->bdev);
+				if (!ret) {
+					cpu_relax();
+					if ((++spins & 15) == 0 &&
+					    !ktime_before(ktime_get(), deadline))
+						break;
+				} else {
+					spins = 0;
+				}
+			}
+		}
+	}
+	dm_put_live_table(md, srcu_idx);
+}
+
 static const struct blk_dm_poller_ops dm_poller_ops = {
 	.can_poll = dm_can_poll_bdev,
 	.poll_once = dm_poll_bdev_once,
+	.poll_wait = dm_poll_bdev_wait,
 };
 
 static int __init dm_init(void)
