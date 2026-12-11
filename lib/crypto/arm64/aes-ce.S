@@ -212,16 +212,6 @@
 	.endif
 	.endm
 
-SYM_FUNC_START_LOCAL(aes_encrypt_block8x)
-	do_block_8x	e, w3
-	ret
-SYM_FUNC_END(aes_encrypt_block8x)
-
-SYM_FUNC_START_LOCAL(aes_decrypt_block8x)
-	do_block_8x	d, w3
-	ret
-SYM_FUNC_END(aes_decrypt_block8x)
-
 	/*
 	 * Multiply four 128-bit XTS tweaks (s0..s3) by x^4 in GF(2^128) in
 	 * parallel into d0..d3, using v0..v7 as scratch and xtsmask (v16, with
