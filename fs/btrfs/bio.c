@@ -21,11 +21,19 @@ static unsigned int verify_read_part_kb = 128;
 module_param(verify_read_part_kb, uint, 0644);
 MODULE_PARM_DESC(verify_read_part_kb, "Split verified data reads into chunks of this size in KiB (0 disables)");
 
+static bool verify_read_nomerge = false;
+module_param(verify_read_nomerge, bool, 0644);
+MODULE_PARM_DESC(verify_read_nomerge, "Mark split verified data reads REQ_NOMERGE");
+
 static bool inline_read_endio = true;
 module_param(inline_read_endio, bool, 0644);
 MODULE_PARM_DESC(inline_read_endio, "Verify data read checksums inline in sleepable task context");
 
-static unsigned int async_csum_min_kb = 512;
+static bool inline_write_endio = true;
+module_param(inline_write_endio, bool, 0644);
+MODULE_PARM_DESC(inline_write_endio, "Finish sync direct data writes inline in sleepable task context");
+
+static unsigned int async_csum_min_kb = 256;
 module_param(async_csum_min_kb, uint, 0644);
 MODULE_PARM_DESC(async_csum_min_kb, "Minimum write bio size in KiB for async checksum calculation");
 
@@ -116,6 +124,7 @@ static struct btrfs_bio *btrfs_split_bio(struct btrfs_fs_info *fs_info,
 	bbio->can_use_append = orig_bbio->can_use_append;
 	bbio->is_scrub = orig_bbio->is_scrub;
 	bbio->is_remap = orig_bbio->is_remap;
+	bbio->sync_direct_write = orig_bbio->sync_direct_write;
 
 	atomic_inc(&orig_bbio->pending_ios);
 	return bbio;
@@ -459,10 +468,18 @@ static void btrfs_simple_end_io(struct bio *bio)
 
 	if (bio->bi_status)
 		btrfs_log_dev_io_error(bio, dev);
-	else if (READ_ONCE(inline_read_endio) && in_task() && !irqs_disabled() &&
-		 bio_op(bio) == REQ_OP_READ && is_data_bbio(bbio) &&
-		 btrfs_try_inline_read_endio(bbio))
-		return;
+	else if (in_task() && !irqs_disabled() && is_data_bbio(bbio)) {
+		if (bio_op(bio) == REQ_OP_READ &&
+		    READ_ONCE(inline_read_endio) &&
+		    btrfs_try_inline_read_endio(bbio))
+			return;
+		if (bio_op(bio) == REQ_OP_WRITE &&
+		    READ_ONCE(inline_write_endio) &&
+		    bbio->sync_direct_write && !bio_is_zone_append(bio)) {
+			btrfs_bio_end_io(bbio, BLK_STS_OK);
+			return;
+		}
+	}
 
 	INIT_WORK(&bbio->end_io_work, simple_end_io_work);
 	queue_work(btrfs_end_io_wq(fs_info, bio), &bbio->end_io_work);
@@ -914,7 +931,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		bbio = split;
 		bio = &bbio->bio;
 	}
-	if (separate_read)
+	if (separate_read && READ_ONCE(verify_read_nomerge))
 		bio->bi_opf |= REQ_NOMERGE;
 
 	/*

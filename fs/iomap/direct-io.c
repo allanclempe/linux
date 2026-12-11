@@ -5,6 +5,8 @@
  */
 #include <linux/bio-integrity.h>
 #include <linux/blk-crypto.h>
+#include <linux/blk-bdev-poll.h>
+#include <linux/hrtimer.h>
 #include <linux/fscrypt.h>
 #include <linux/pagemap.h>
 #include <linux/iomap.h>
@@ -895,6 +897,36 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 		if (!wait_for_completion) {
 			trace_iomap_dio_rw_queued(inode, iomi.pos, iomi.len);
 			return ERR_PTR(-EIOCBQUEUED);
+		}
+
+		if (dio->dops && dio->dops->poll_cfg &&
+		    READ_ONCE(dio->submit.waiter)) {
+			struct iomap_dio_poll_cfg pcfg = {};
+
+			if (dio->dops->poll_cfg(iocb, dio->size,
+						!!(dio->flags & IOMAP_DIO_WRITE),
+						&pcfg) &&
+			    pcfg.bdev && pcfg.max_us &&
+			    blk_bdev_can_poll_direct(pcfg.bdev)) {
+				ktime_t now = ktime_get();
+				ktime_t deadline = ktime_add_us(now, pcfg.max_us);
+
+				if (pcfg.sleep_us && READ_ONCE(dio->submit.waiter)) {
+					ktime_t wake = ktime_add_us(now, pcfg.sleep_us);
+
+					set_current_state(TASK_UNINTERRUPTIBLE);
+					if (READ_ONCE(dio->submit.waiter))
+						schedule_hrtimeout(&wake, HRTIMER_MODE_ABS);
+					__set_current_state(TASK_RUNNING);
+				}
+
+				while (READ_ONCE(dio->submit.waiter) &&
+				       !need_resched() &&
+				       ktime_before(ktime_get(), deadline)) {
+					if (!blk_bdev_poll_once(pcfg.bdev))
+						cpu_relax();
+				}
+			}
 		}
 
 		for (;;) {

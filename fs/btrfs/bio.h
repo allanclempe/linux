@@ -98,6 +98,9 @@ struct btrfs_bio {
 	/* A synchronous direct reader is waiting for this submission. */
 	bool sync_direct_read:1;
 
+	/* A synchronous direct writer is waiting for this submission. */
+	bool sync_direct_write:1;
+
 	/* This bio is part of a read split for parallel checksum verification. */
 	bool split_verify_read:1;
 

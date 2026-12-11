@@ -224,6 +224,14 @@ asmlinkage void ce_aes_xts_encrypt(u8 out[], u8 const in[], u32 const rk1[],
 asmlinkage void ce_aes_xts_decrypt(u8 out[], u8 const in[], u32 const rk1[],
 				   int rounds, int bytes, u32 const rk2[],
 				   u8 iv[], int first);
+asmlinkage void ce_aes_xts_encrypt_pretw(u8 out[], u8 const in[],
+					 u32 const rk1[], int rounds,
+					 int sector_bytes, u8 const tweaks[],
+					 int n_sectors);
+asmlinkage void ce_aes_xts_decrypt_pretw(u8 out[], u8 const in[],
+					 u32 const rk1[], int rounds,
+					 int sector_bytes, u8 const tweaks[],
+					 int n_sectors);
 asmlinkage void ce_aes_essiv_cbc_encrypt(u8 out[], u8 const in[],
 					 u32 const rk1[], int rounds,
 					 int blocks, u8 iv[], u32 const rk2[]);

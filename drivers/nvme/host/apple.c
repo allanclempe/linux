@@ -9,7 +9,6 @@
  * Copyright (c) 2015-2016 HGST, a Western Digital Company.
  */
 
-#include <linux/arch_topology.h>
 #include <linux/async.h>
 #include <linux/blk-crypto.h>
 #include <linux/blk-crypto-profile.h>
@@ -47,7 +46,6 @@
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/reset.h>
-#include <linux/sched/topology.h>
 #include <linux/time64.h>
 
 #include "nvme.h"
@@ -1371,9 +1369,34 @@ apple_nvme_queue_tagset(struct apple_nvme *anv, struct apple_nvme_queue *q)
 		return anv->tagset.tags[0];
 }
 
+static inline bool apple_nvme_try_complete_req(struct request *req,
+					       __le16 status,
+					       union nvme_result result,
+					       bool from_poll)
+{
+	struct nvme_request *rq;
+	struct nvme_ctrl *ctrl;
+
+	if (!from_poll)
+		return nvme_try_complete_req(req, status, result);
+
+	rq = nvme_req(req);
+	ctrl = rq->ctrl;
+	if (!(ctrl->quirks & NVME_QUIRK_SKIP_CID_GEN))
+		rq->genctr++;
+	rq->status = le16_to_cpu(status) >> 1;
+	rq->result = result;
+	nvme_should_fail(req);
+	if (unlikely(blk_should_fake_timeout(req->q)))
+		return true;
+	WRITE_ONCE(req->state, MQ_RQ_COMPLETE);
+	return false;
+}
+
 static inline void apple_nvme_handle_cqe(struct apple_nvme_queue *q,
 					 struct io_comp_batch *iob,
-					 struct rq_list *direct, u16 idx)
+					 struct rq_list *direct, u16 idx,
+					 bool from_poll)
 {
 	struct apple_nvme *anv = queue_to_apple_nvme(q);
 	struct nvme_completion *cqe = &q->cqes[idx];
@@ -1413,7 +1436,8 @@ static inline void apple_nvme_handle_cqe(struct apple_nvme_queue *q,
 		return;
 	}
 
-	if (!nvme_try_complete_req(req, cqe->status, cqe->result) &&
+	if (!apple_nvme_try_complete_req(req, cqe->status, cqe->result,
+					 from_poll) &&
 	    !blk_mq_add_to_batch(req, iob,
 				 nvme_req(req)->status != NVME_SC_SUCCESS,
 				 apple_nvme_complete_batch))
@@ -1435,7 +1459,7 @@ static inline void apple_nvme_update_cq_head(struct apple_nvme_queue *q)
 
 static bool apple_nvme_poll_cq(struct apple_nvme_queue *q,
 			       struct io_comp_batch *iob,
-			       struct rq_list *direct)
+			       struct rq_list *direct, bool from_poll)
 {
 	bool found = false;
 
@@ -1448,7 +1472,8 @@ static bool apple_nvme_poll_cq(struct apple_nvme_queue *q,
 		 */
 		dma_rmb();
 		apple_nvme_handle_cqe(q, iob, direct,
-				      apple_nvme_cq_head(q->cq_state));
+				      apple_nvme_cq_head(q->cq_state),
+				      from_poll);
 		apple_nvme_update_cq_head(q);
 	}
 
@@ -1460,12 +1485,12 @@ static bool apple_nvme_poll_cq(struct apple_nvme_queue *q,
 
 static bool apple_nvme_drain_cq(struct apple_nvme_queue *q, bool force,
 				struct io_comp_batch *iob,
-				struct rq_list *direct)
+				struct rq_list *direct, bool from_poll)
 {
 	if (!apple_nvme_queue_enabled(q) && !force)
 		return false;
 
-	return apple_nvme_poll_cq(q, iob, direct);
+	return apple_nvme_poll_cq(q, iob, direct, from_poll);
 }
 
 static inline void apple_nvme_mark_polled_cqes(struct apple_nvme *anv)
@@ -1492,7 +1517,7 @@ static bool apple_nvme_handle_cq(struct apple_nvme_queue *q, bool force)
 	bool found;
 
 	spin_lock_irqsave(&anv->lock, flags);
-	found = apple_nvme_drain_cq(q, force, &iob, &direct);
+	found = apple_nvme_drain_cq(q, force, &iob, &direct, false);
 	/* Let a completion interrupt waiting for these entries claim them. */
 	if (found && !force)
 		apple_nvme_mark_polled_cqes(anv);
@@ -1506,9 +1531,9 @@ static bool apple_nvme_handle_queues(struct apple_nvme *anv,
 				     struct io_comp_batch *iob,
 				     struct rq_list *direct)
 {
-	bool found = apple_nvme_drain_cq(&anv->ioq, false, iob, direct);
+	bool found = apple_nvme_drain_cq(&anv->ioq, false, iob, direct, false);
 
-	found |= apple_nvme_drain_cq(&anv->adminq, false, iob, direct);
+	found |= apple_nvme_drain_cq(&anv->adminq, false, iob, direct, false);
 	return found;
 }
 
@@ -2375,7 +2400,7 @@ static int apple_nvme_poll(struct blk_mq_hw_ctx *hctx,
 	spin_lock_irqsave(&anv->lock, flags);
 	if (!apple_nvme_m5_retained(anv) && !READ_ONCE(anv->detached) &&
 	    !apple_nvme_m5_fenced(anv)) {
-		found = apple_nvme_drain_cq(q, false, iob, &direct);
+		found = apple_nvme_drain_cq(q, false, iob, &direct, true);
 		if (found)
 			apple_nvme_mark_polled_cqes(anv);
 	}
@@ -3535,31 +3560,6 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 			       "nvme-apple", anv);
 	if (ret)
 		goto out_detach_genpd;
-
-	/* Prefer performance cores on heterogeneous Apple Silicon to avoid
-	 * E-core completion bottlenecks and cross-cluster softirq IPIs.
-	 */
-	{
-		unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
-		cpumask_t pcore_mask;
-		unsigned int cpu;
-
-		for_each_online_cpu(cpu) {
-			unsigned long cap = arch_scale_cpu_capacity(cpu);
-
-			smallest = min(smallest, cap);
-			largest = max(largest, cap);
-		}
-		if (smallest < largest) {
-			cpumask_clear(&pcore_mask);
-			for_each_online_cpu(cpu) {
-				if (arch_scale_cpu_capacity(cpu) > smallest)
-					cpumask_set_cpu(cpu, &pcore_mask);
-			}
-			if (!cpumask_empty(&pcore_mask))
-				irq_set_affinity(anv->irq, &pcore_mask);
-		}
-	}
 
 	/*
 	 * A post-M4 boot stage may leave RTKit fully running.  Prime the known

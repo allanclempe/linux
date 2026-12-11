@@ -40,6 +40,7 @@
 #include <linux/part_stat.h>
 #include <linux/sched/sysctl.h>
 #include <linux/blk-crypto.h>
+#include <linux/blk-bdev-poll.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/block.h>
@@ -1020,6 +1021,87 @@ int bio_poll(struct bio *bio, struct io_comp_batch *iob, unsigned int flags)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(bio_poll);
+
+static const struct blk_dm_poller_ops *blk_dm_poller;
+
+void blk_register_dm_poller(const struct blk_dm_poller_ops *ops)
+{
+	WRITE_ONCE(blk_dm_poller, ops);
+}
+EXPORT_SYMBOL_GPL(blk_register_dm_poller);
+
+void blk_unregister_dm_poller(const struct blk_dm_poller_ops *ops)
+{
+	if (READ_ONCE(blk_dm_poller) == ops)
+		WRITE_ONCE(blk_dm_poller, NULL);
+}
+EXPORT_SYMBOL_GPL(blk_unregister_dm_poller);
+
+bool blk_bdev_can_poll_direct(struct block_device *bdev)
+{
+	struct request_queue *q;
+
+	if (!bdev)
+		return false;
+	q = bdev_get_queue(bdev);
+	if (!q)
+		return false;
+	if (queue_is_mq(q))
+		return q->tag_set &&
+		       q->tag_set->nr_maps > HCTX_TYPE_POLL &&
+		       q->tag_set->map[HCTX_TYPE_POLL].nr_queues > 0 &&
+		       q->mq_ops && q->mq_ops->poll;
+	else {
+		const struct blk_dm_poller_ops *ops = READ_ONCE(blk_dm_poller);
+
+		return ops && ops->can_poll && ops->can_poll(bdev);
+	}
+}
+EXPORT_SYMBOL_GPL(blk_bdev_can_poll_direct);
+
+int blk_bdev_poll_once(struct block_device *bdev)
+{
+	struct request_queue *q;
+	int ret = 0;
+
+	if (!bdev)
+		return 0;
+	q = bdev_get_queue(bdev);
+	if (!q)
+		return 0;
+	if (queue_is_mq(q)) {
+		struct blk_mq_tag_set *set = q->tag_set;
+		DEFINE_IO_COMP_BATCH(iob);
+		unsigned int qoff, nq, i;
+
+		if (!set || set->nr_maps <= HCTX_TYPE_POLL ||
+		    !q->mq_ops || !q->mq_ops->poll)
+			return 0;
+		nq = set->map[HCTX_TYPE_POLL].nr_queues;
+		if (!nq)
+			return 0;
+		if (!percpu_ref_tryget(&q->q_usage_counter))
+			return 0;
+		qoff = set->map[HCTX_TYPE_POLL].queue_offset;
+		for (i = 0; i < nq && (qoff + i) < q->nr_hw_queues; i++) {
+			struct blk_mq_hw_ctx *hctx = q->queue_hw_ctx[qoff + i];
+
+			if (hctx)
+				ret += q->mq_ops->poll(hctx, &iob);
+		}
+		if (!rq_list_empty(&iob.req_list))
+			iob.complete(&iob);
+		blk_queue_exit(q);
+		return ret;
+	} else {
+		const struct blk_dm_poller_ops *ops = READ_ONCE(blk_dm_poller);
+
+		if (ops && ops->poll_once)
+			return ops->poll_once(bdev);
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(blk_bdev_poll_once);
 
 /*
  * Helper to implement file_operations.iopoll.  Requires the bio to be stored

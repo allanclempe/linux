@@ -85,7 +85,6 @@ struct dm_crypt_io {
 	struct bio *base_bio;
 	u8 *integrity_metadata;
 	bool integrity_metadata_from_pool:1;
-	bool direct_write_submit:1;
 
 	struct work_struct work;
 
@@ -275,17 +274,13 @@ static bool bulk_pcore_hint = true;
 module_param(bulk_pcore_hint, bool, 0644);
 MODULE_PARM_DESC(bulk_pcore_hint, "Request capacity floor above smallest cores for bulk kcryptd work");
 
-static bool inline_small_writes = true;
-module_param(inline_small_writes, bool, 0644);
-MODULE_PARM_DESC(inline_small_writes, "Encrypt small non-rotational writes inline in caller task context");
+static bool pcore_wq = true;
+module_param(pcore_wq, bool, 0644);
+MODULE_PARM_DESC(pcore_wq, "Restrict unbound kcryptd workqueue to higher-capacity CPUs on heterogeneous systems");
 
-static bool inline_bulk_writes = false;
-module_param(inline_bulk_writes, bool, 0644);
-MODULE_PARM_DESC(inline_bulk_writes, "Encrypt bulk non-rotational writes inline in caller task context");
-
-static bool no_read_wq_small = false;
-module_param(no_read_wq_small, bool, 0644);
-MODULE_PARM_DESC(no_read_wq_small, "Decrypt small reads without queuing to kcryptd workqueue");
+static bool split_read_nomerge = false;
+module_param(split_read_nomerge, bool, 0644);
+MODULE_PARM_DESC(split_read_nomerge, "Mark dm-crypt split read pieces REQ_NOMERGE");
 
 static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, bool no_split)
 {
@@ -1822,7 +1817,6 @@ static void crypt_io_init(struct dm_crypt_io *io, struct crypt_config *cc,
 	io->ctx.r.req = NULL;
 	io->integrity_metadata = NULL;
 	io->integrity_metadata_from_pool = false;
-	io->direct_write_submit = false;
 	atomic_set(&io->io_pending, 0);
 }
 
@@ -2062,8 +2056,7 @@ static void kcryptd_crypt_write_io_submit(struct dm_crypt_io *io, int async)
 
 	if ((likely(!async) && (test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags) ||
 				(READ_ONCE(ssd_direct_write) && cc->nonrot))) ||
-	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags) ||
-	    io->direct_write_submit) {
+	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags)) {
 		dm_submit_bio_remap(io->base_bio, clone);
 		return;
 	}
@@ -2342,15 +2335,11 @@ static void kcryptd_bulk_crypt(struct work_struct *work)
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
-	bool is_read = (bio_data_dir(io->base_bio) == READ);
-	bool bypass_wq =
-		(is_read && (test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) ||
-			     (READ_ONCE(no_read_wq_small) && cc->fast_xts &&
-			      io->base_bio->bi_iter.bi_size <= SZ_16K))) ||
-		(!is_read && (test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags) ||
-			      io->direct_write_submit));
 
-	if (bypass_wq) {
+	if ((bio_data_dir(io->base_bio) == READ &&
+	     test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags)) ||
+	    (bio_data_dir(io->base_bio) == WRITE &&
+	     test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags))) {
 		/*
 		 * in_hardirq(): Crypto API's skcipher_walk_first() refuses to work in hard IRQ context.
 		 * irqs_disabled(): the kernel may run some IO completion from the idle thread, but
@@ -3343,23 +3332,36 @@ static unsigned int crypt_bulk_util_min(struct crypt_config *cc)
 	return smallest + 1;
 }
 
-static bool crypt_can_inline_write(struct crypt_config *cc, struct bio *bio)
+static void crypt_apply_pcore_wq_attrs(struct crypt_config *cc)
 {
-	unsigned int sz = bio->bi_iter.bi_size;
+	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+	struct workqueue_attrs *attrs;
+	unsigned int cpu;
 
-	if (!cc->fast_xts || !cc->nonrot ||
-	    bio_op(bio) != REQ_OP_WRITE ||
-	    (bio->bi_opf & (REQ_FUA | REQ_PREFLUSH | REQ_ATOMIC | REQ_META |
-			    REQ_NOWAIT | REQ_SWAP)) ||
-	    !in_task() || irqs_disabled() ||
-	    (current->flags & (PF_MEMALLOC | PF_WQ_WORKER)))
-		return false;
+	if (!READ_ONCE(pcore_wq) || test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
+		return;
 
-	if (sz <= SZ_16K && READ_ONCE(inline_small_writes))
-		return true;
-	if (sz >= SZ_64K && READ_ONCE(inline_bulk_writes))
-		return true;
-	return false;
+	for_each_possible_cpu(cpu) {
+		unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+		smallest = min(smallest, cap);
+		largest = max(largest, cap);
+	}
+	if (smallest >= largest)
+		return;
+
+	attrs = alloc_workqueue_attrs();
+	if (!attrs)
+		return;
+
+	cpumask_clear(attrs->cpumask);
+	for_each_possible_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) > smallest)
+			cpumask_set_cpu(cpu, attrs->cpumask);
+	}
+	if (!cpumask_empty(attrs->cpumask))
+		apply_workqueue_attrs(cc->crypt_queue, attrs);
+	free_workqueue_attrs(attrs);
 }
 
 /*
@@ -3581,6 +3583,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
 	cc->bulk_util_min = crypt_bulk_util_min(cc);
+	crypt_apply_pcore_wq_attrs(cc);
 
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
@@ -3616,7 +3619,7 @@ bad:
 static void crypt_accept_partial_bio(struct bio *bio, unsigned int n_sectors)
 {
 	dm_accept_partial_bio(bio, n_sectors);
-	if (bio_data_dir(bio) == READ)
+	if (bio_data_dir(bio) == READ && READ_ONCE(split_read_nomerge))
 		bio->bi_opf |= REQ_NOMERGE;
 }
 
@@ -3695,10 +3698,8 @@ static int crypt_map(struct dm_target *ti, struct bio *bio)
 	if (bio_data_dir(io->base_bio) == READ) {
 		if (kcryptd_io_read(io, CRYPT_MAP_READ_GFP))
 			kcryptd_queue_read(io);
-	} else {
-		io->direct_write_submit = crypt_can_inline_write(cc, bio);
+	} else
 		kcryptd_queue_crypt(io);
-	}
 
 	return DM_MAPIO_SUBMITTED;
 }

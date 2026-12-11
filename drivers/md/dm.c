@@ -32,6 +32,7 @@
 #include <linux/part_stat.h>
 #include <linux/blk-crypto.h>
 #include <linux/blk-crypto-profile.h>
+#include <linux/blk-bdev-poll.h>
 
 #define DM_MSG_PREFIX "core"
 
@@ -266,6 +267,60 @@ static void (*_exits[])(void) = {
 	dm_statistics_exit,
 };
 
+static const struct block_device_operations dm_blk_dops;
+
+static bool dm_can_poll_bdev(struct block_device *bdev)
+{
+	struct mapped_device *md;
+	struct dm_table *map;
+	struct dm_dev_internal *dd;
+	int srcu_idx;
+	bool can_poll = false;
+
+	if (bdev->bd_disk->fops != &dm_blk_dops)
+		return false;
+	md = bdev->bd_disk->private_data;
+	if (!md)
+		return false;
+	map = dm_get_live_table(md, &srcu_idx);
+	if (map) {
+		list_for_each_entry(dd, dm_table_get_devices(map), list) {
+			if (blk_bdev_can_poll_direct(dd->dm_dev->bdev)) {
+				can_poll = true;
+				break;
+			}
+		}
+	}
+	dm_put_live_table(md, srcu_idx);
+	return can_poll;
+}
+
+static int dm_poll_bdev_once(struct block_device *bdev)
+{
+	struct mapped_device *md;
+	struct dm_table *map;
+	struct dm_dev_internal *dd;
+	int srcu_idx, ret = 0;
+
+	if (bdev->bd_disk->fops != &dm_blk_dops)
+		return 0;
+	md = bdev->bd_disk->private_data;
+	if (!md)
+		return 0;
+	map = dm_get_live_table(md, &srcu_idx);
+	if (map) {
+		list_for_each_entry(dd, dm_table_get_devices(map), list)
+			ret += blk_bdev_poll_once(dd->dm_dev->bdev);
+	}
+	dm_put_live_table(md, srcu_idx);
+	return ret;
+}
+
+static const struct blk_dm_poller_ops dm_poller_ops = {
+	.can_poll = dm_can_poll_bdev,
+	.poll_once = dm_poll_bdev_once,
+};
+
 static int __init dm_init(void)
 {
 	const int count = ARRAY_SIZE(_inits);
@@ -282,6 +337,7 @@ static int __init dm_init(void)
 			goto bad;
 	}
 
+	blk_register_dm_poller(&dm_poller_ops);
 	return 0;
 bad:
 	while (i--)
@@ -293,6 +349,8 @@ bad:
 static void __exit dm_exit(void)
 {
 	int i = ARRAY_SIZE(_exits);
+
+	blk_unregister_dm_poller(&dm_poller_ops);
 
 	while (i--)
 		_exits[i]();

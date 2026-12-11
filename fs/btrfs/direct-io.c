@@ -18,6 +18,22 @@ static unsigned int pipeline_write_kb = 256;
 module_param(pipeline_write_kb, uint, 0644);
 MODULE_PARM_DESC(pipeline_write_kb, "Chunk size in KiB for pipelined bounced direct writes (0 disables)");
 
+static unsigned int dio_poll_min_kb = 64;
+module_param(dio_poll_min_kb, uint, 0644);
+MODULE_PARM_DESC(dio_poll_min_kb, "Minimum sync direct I/O size in KiB for hybrid polling (0 disables)");
+
+static unsigned int dio_poll_max_us = 600;
+module_param(dio_poll_max_us, uint, 0644);
+MODULE_PARM_DESC(dio_poll_max_us, "Maximum hybrid poll time in microseconds for sync direct I/O");
+
+static unsigned int dio_poll_read_sleep_us = 0;
+module_param(dio_poll_read_sleep_us, uint, 0644);
+MODULE_PARM_DESC(dio_poll_read_sleep_us, "Initial sleep in microseconds before polling sync direct reads");
+
+static unsigned int dio_poll_write_sleep_us = 0;
+module_param(dio_poll_write_sleep_us, uint, 0644);
+MODULE_PARM_DESC(dio_poll_write_sleep_us, "Initial sleep in microseconds before polling sync direct writes");
+
 struct btrfs_dio_data {
 	loff_t old_isize;
 	struct extent_changeset *data_reserved;
@@ -26,6 +42,7 @@ struct btrfs_dio_data {
 	bool nocow_done;
 	bool updated_isize;
 	bool sync_direct_read;
+	bool sync_direct_write;
 };
 
 struct btrfs_dio_private {
@@ -839,6 +856,7 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 	btrfs_bio_init(bbio, BTRFS_I(iter->inode), file_offset,
 		       btrfs_dio_end_io, bio->bi_private);
 	bbio->sync_direct_read = dio_data->sync_direct_read;
+	bbio->sync_direct_write = dio_data->sync_direct_write;
 
 	dip->file_offset = file_offset;
 	dip->bytes = bio->bi_iter.bi_size;
@@ -885,8 +903,33 @@ static size_t btrfs_pipeline_write_size(const struct iomap_iter *iter)
 	return (size_t)kb * SZ_1K;
 }
 
+static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
+			       bool is_write, struct iomap_dio_poll_cfg *cfg)
+{
+	unsigned int min_kb = READ_ONCE(dio_poll_min_kb);
+	unsigned int max_us = READ_ONCE(dio_poll_max_us);
+	struct btrfs_fs_info *fs_info;
+	struct btrfs_device *dev;
+
+	if (!min_kb || !max_us || size < (size_t)min_kb * SZ_1K)
+		return false;
+	fs_info = BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
+	if (fs_info->fs_devices->num_devices != 1)
+		return false;
+	dev = READ_ONCE(fs_info->fs_devices->latest_dev);
+	if (!dev || !dev->bdev)
+		return false;
+
+	cfg->bdev = dev->bdev;
+	cfg->max_us = max_us;
+	cfg->sleep_us = is_write ? READ_ONCE(dio_poll_write_sleep_us) :
+				   READ_ONCE(dio_poll_read_sleep_us);
+	return true;
+}
+
 static const struct iomap_dio_ops btrfs_dio_ops = {
 	.pipeline_write_size	= btrfs_pipeline_write_size,
+	.poll_cfg		= btrfs_dio_poll_cfg,
 	.submit_io		= btrfs_dio_submit_io,
 	.bio_set		= &btrfs_dio_bioset,
 };
@@ -924,7 +967,9 @@ static bool need_stable_write(struct btrfs_inode *inode)
 static struct iomap_dio *btrfs_dio_write(struct kiocb *iocb, struct iov_iter *iter,
 					 size_t done_before)
 {
-	struct btrfs_dio_data data = { 0 };
+	struct btrfs_dio_data data = {
+		.sync_direct_write = is_sync_kiocb(iocb),
+	};
 	unsigned int dio_flags = IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED;
 	struct inode *inode = file_inode(iocb->ki_filp);
 

@@ -143,3 +143,83 @@
 #define MAX_STRIDE	5
 
 #include "aes-modes.S"
+
+	/*
+	 * ce_aes_xts_encrypt_pretw(u8 out[], u8 const in[], u32 const rk1[],
+	 *			    int rounds, int sector_bytes,
+	 *			    u8 const tweaks[], int n_sectors)
+	 * ce_aes_xts_decrypt_pretw(u8 out[], u8 const in[], u32 const rk1[],
+	 *			    int rounds, int sector_bytes,
+	 *			    u8 const tweaks[], int n_sectors)
+	 *
+	 * Preconditions: sector_bytes > 0 && (sector_bytes & 63) == 0,
+	 * n_sectors > 0, and tweaks[0..n_sectors-1] hold pre-encrypted
+	 * 16-byte initial tweaks. Loads rk1 once across all n_sectors.
+	 */
+SYM_FUNC_START(ce_aes_xts_encrypt_pretw)
+	frame_push	0
+	xts_load_mask	v8
+	enc_prepare	w3, x2, x8
+.Lxts_enc_pretw_sector:
+	ld1		{v4.16b}, [x5], #16
+	mov		w9, w4
+	b		.Lxts_enc_pretw_4x
+.Lxts_enc_pretw_next:
+	next_tweak	v4, v4, v8
+.Lxts_enc_pretw_4x:
+	ld1		{v0.16b-v3.16b}, [x1], #64
+	next_tweak	v5, v4, v8
+	eor		v0.16b, v0.16b, v4.16b
+	next_tweak	v6, v5, v8
+	eor		v1.16b, v1.16b, v5.16b
+	eor		v2.16b, v2.16b, v6.16b
+	next_tweak	v7, v6, v8
+	eor		v3.16b, v3.16b, v7.16b
+	bl		aes_encrypt_block4x
+	eor		v3.16b, v3.16b, v7.16b
+	eor		v0.16b, v0.16b, v4.16b
+	eor		v1.16b, v1.16b, v5.16b
+	eor		v2.16b, v2.16b, v6.16b
+	st1		{v0.16b-v3.16b}, [x0], #64
+	mov		v4.16b, v7.16b
+	subs		w9, w9, #64
+	bgt		.Lxts_enc_pretw_next
+	subs		w6, w6, #1
+	bgt		.Lxts_enc_pretw_sector
+	frame_pop
+	ret
+SYM_FUNC_END(ce_aes_xts_encrypt_pretw)
+
+SYM_FUNC_START(ce_aes_xts_decrypt_pretw)
+	frame_push	0
+	xts_load_mask	v8
+	dec_prepare	w3, x2, x8
+.Lxts_dec_pretw_sector:
+	ld1		{v4.16b}, [x5], #16
+	mov		w9, w4
+	b		.Lxts_dec_pretw_4x
+.Lxts_dec_pretw_next:
+	next_tweak	v4, v4, v8
+.Lxts_dec_pretw_4x:
+	ld1		{v0.16b-v3.16b}, [x1], #64
+	next_tweak	v5, v4, v8
+	eor		v0.16b, v0.16b, v4.16b
+	next_tweak	v6, v5, v8
+	eor		v1.16b, v1.16b, v5.16b
+	eor		v2.16b, v2.16b, v6.16b
+	next_tweak	v7, v6, v8
+	eor		v3.16b, v3.16b, v7.16b
+	bl		aes_decrypt_block4x
+	eor		v3.16b, v3.16b, v7.16b
+	eor		v0.16b, v0.16b, v4.16b
+	eor		v1.16b, v1.16b, v5.16b
+	eor		v2.16b, v2.16b, v6.16b
+	st1		{v0.16b-v3.16b}, [x0], #64
+	mov		v4.16b, v7.16b
+	subs		w9, w9, #64
+	bgt		.Lxts_dec_pretw_next
+	subs		w6, w6, #1
+	bgt		.Lxts_dec_pretw_sector
+	frame_pop
+	ret
+SYM_FUNC_END(ce_aes_xts_decrypt_pretw)

@@ -607,9 +607,42 @@ void arm64_ce_aes_xts_plain64_crypt(struct crypto_skcipher *tfm,
 	int rounds = 6 + ctx->key1.key_length / 4;
 	const u32 *rk1 = encrypt ? ctx->key1.key_enc : ctx->key1.key_dec;
 	const u32 *rk2 = ctx->key2.key_enc;
-	u8 iv[AES_BLOCK_SIZE];
+
+	if (likely(sector_size && (sector_size & 63) == 0)) {
+		u8 tweaks[32 * AES_BLOCK_SIZE];
+
+		scoped_ksimd() {
+			while (nbytes >= sector_size) {
+				unsigned int batch = min(nbytes / sector_size, 32U);
+				unsigned int bytes = batch * sector_size;
+				unsigned int i;
+
+				for (i = 0; i < batch; i++) {
+					*(__le64 *)&tweaks[i * AES_BLOCK_SIZE] =
+						cpu_to_le64(iv_sector);
+					*(__le64 *)&tweaks[i * AES_BLOCK_SIZE + 8] = 0;
+					iv_sector += iv_step;
+				}
+				ce_aes_ecb_encrypt(tweaks, tweaks, rk2, rounds, batch);
+				if (encrypt)
+					ce_aes_xts_encrypt_pretw(dst, src, rk1, rounds,
+								 sector_size, tweaks,
+								 batch);
+				else
+					ce_aes_xts_decrypt_pretw(dst, src, rk1, rounds,
+								 sector_size, tweaks,
+								 batch);
+				dst += bytes;
+				src += bytes;
+				nbytes -= bytes;
+			}
+		}
+		return;
+	}
 
 	scoped_ksimd() {
+		u8 iv[AES_BLOCK_SIZE];
+
 		while (nbytes >= sector_size) {
 			*(__le64 *)iv = cpu_to_le64(iv_sector);
 			*(__le64 *)(iv + 8) = 0;
