@@ -302,13 +302,17 @@ static bool pcore_prefer_top = true;
 module_param(pcore_prefer_top, bool, 0644);
 MODULE_PARM_DESC(pcore_prefer_top, "Prefer highest-capacity idle cores before secondary fast cores");
 
-static bool pcore_small_io = true;
+static bool pcore_small_io;
 module_param(pcore_small_io, bool, 0644);
 MODULE_PARM_DESC(pcore_small_io, "Use dedicated fast-core workers for small <=PAGE_SIZE kcryptd work");
 
 static unsigned int inline_small_write_kb = 16;
 module_param(inline_small_write_kb, uint, 0644);
 MODULE_PARM_DESC(inline_small_write_kb, "Encrypt fast_xts writes up to this size in KiB inline in task context (0 disables)");
+
+static bool inline_pipe_tail_write = true;
+module_param(inline_pipe_tail_write, bool, 0644);
+MODULE_PARM_DESC(inline_pipe_tail_write, "Encrypt the final chunk of a pipelined sync direct write inline on the caller core");
 
 static unsigned int inline_small_read_kb = 16;
 module_param(inline_small_read_kb, uint, 0644);
@@ -329,6 +333,10 @@ MODULE_PARM_DESC(remote_cluster_read, "Prefer remote-cluster idle P-cores first 
 static bool inline_poll_read = true;
 module_param(inline_poll_read, bool, 0644);
 MODULE_PARM_DESC(inline_poll_read, "Decrypt the final polled read chunk inline on the polling P-core");
+
+static bool inline_poll_last_only = true;
+module_param(inline_poll_last_only, bool, 0644);
+MODULE_PARM_DESC(inline_poll_last_only, "Only decrypt a polled read inline when no more NVMe requests remain in flight");
 
 static bool split_read_nomerge = false;
 module_param(split_read_nomerge, bool, 0644);
@@ -2548,12 +2556,16 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 	queue_work(cc->crypt_queue, &io->work);
 }
 
-static void dm_crypt_poll_flush_deferred(void)
+static void dm_crypt_poll_flush_deferred(bool inline_now)
 {
 	struct dm_crypt_io *io = raw_cpu_xchg(dm_crypt_poll_deferred_read, NULL);
 
-	if (io)
+	if (!io)
+		return;
+	if (inline_now || !READ_ONCE(inline_poll_last_only))
 		kcryptd_crypt_read_convert(io);
+	else
+		kcryptd_queue_crypt_now(io);
 }
 
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
@@ -2585,7 +2597,8 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 	    in_task() && !irqs_disabled()) {
 		unsigned int max_kb = READ_ONCE(inline_small_write_kb);
 
-		if (max_kb && io->base_bio->bi_iter.bi_size <= (u64)max_kb * SZ_1K) {
+		if ((max_kb && io->base_bio->bi_iter.bi_size <= (u64)max_kb * SZ_1K) ||
+		    (READ_ONCE(inline_pipe_tail_write) && blk_crypt_should_inline_write())) {
 			kcryptd_crypt_write_convert(io);
 			return;
 		}
