@@ -223,6 +223,76 @@ SYM_FUNC_START_LOCAL(aes_decrypt_block8x)
 SYM_FUNC_END(aes_decrypt_block8x)
 
 	/*
+	 * Multiply four 128-bit XTS tweaks (s0..s3) by x^4 in GF(2^128) in
+	 * parallel into d0..d3, using v0..v7 as scratch and xtsmask (v16, with
+	 * byte 8 = 0x87 and bytes 9..15 = 0).
+	 */
+	.macro		xts_mul_x4_4x, d0, d1, d2, d3, s0, s1, s2, s3
+	shl		\d0\().2d, \s0\().2d, #4
+	shl		\d1\().2d, \s1\().2d, #4
+	shl		\d2\().2d, \s2\().2d, #4
+	shl		\d3\().2d, \s3\().2d, #4
+	ushr		v0.2d, \s0\().2d, #60
+	ushr		v1.2d, \s1\().2d, #60
+	ushr		v2.2d, \s2\().2d, #60
+	ushr		v3.2d, \s3\().2d, #60
+	pmull2		v4.8h, v0.16b, xtsmask.16b
+	pmull2		v5.8h, v1.16b, xtsmask.16b
+	pmull2		v6.8h, v2.16b, xtsmask.16b
+	pmull2		v7.8h, v3.16b, xtsmask.16b
+	zip1		v4.2d, v4.2d, v0.2d
+	zip1		v5.2d, v5.2d, v1.2d
+	zip1		v6.2d, v6.2d, v2.2d
+	zip1		v7.2d, v7.2d, v3.2d
+	eor		\d0\().16b, \d0\().16b, v4.16b
+	eor		\d1\().16b, \d1\().16b, v5.16b
+	eor		\d2\().16b, \d2\().16b, v6.16b
+	eor		\d3\().16b, \d3\().16b, v7.16b
+	.endm
+
+	/*
+	 * Multiply all eight 128-bit XTS tweaks (v8..v15) by x^8 in GF(2^128)
+	 * in place using baseline ARMv8-A 8-bit pmull2 + byte-granularity ext.
+	 * Uses v0..v5 as scratch and reads xtsmask (v16).
+	 */
+	.macro		xts_mul_x8_8x
+	movi		v0.16b, #0
+	ext		v1.16b, v0.16b, xtsmask.16b, #9
+	pmull2		v2.8h, v8.16b,  v1.16b
+	pmull2		v3.8h, v9.16b,  v1.16b
+	pmull2		v4.8h, v10.16b, v1.16b
+	pmull2		v5.8h, v11.16b, v1.16b
+	ext		v8.16b,  v0.16b, v8.16b,  #15
+	ext		v9.16b,  v0.16b, v9.16b,  #15
+	ext		v10.16b, v0.16b, v10.16b, #15
+	ext		v11.16b, v0.16b, v11.16b, #15
+	ext		v2.16b,  v2.16b, v0.16b,  #14
+	ext		v3.16b,  v3.16b, v0.16b,  #14
+	ext		v4.16b,  v4.16b, v0.16b,  #14
+	ext		v5.16b,  v5.16b, v0.16b,  #14
+	eor		v8.16b,  v8.16b,  v2.16b
+	eor		v9.16b,  v9.16b,  v3.16b
+	eor		v10.16b, v10.16b, v4.16b
+	eor		v11.16b, v11.16b, v5.16b
+	pmull2		v2.8h, v12.16b, v1.16b
+	pmull2		v3.8h, v13.16b, v1.16b
+	pmull2		v4.8h, v14.16b, v1.16b
+	pmull2		v5.8h, v15.16b, v1.16b
+	ext		v12.16b, v0.16b, v12.16b, #15
+	ext		v13.16b, v0.16b, v13.16b, #15
+	ext		v14.16b, v0.16b, v14.16b, #15
+	ext		v15.16b, v0.16b, v15.16b, #15
+	ext		v2.16b,  v2.16b, v0.16b,  #14
+	ext		v3.16b,  v3.16b, v0.16b,  #14
+	ext		v4.16b,  v4.16b, v0.16b,  #14
+	ext		v5.16b,  v5.16b, v0.16b,  #14
+	eor		v12.16b, v12.16b, v2.16b
+	eor		v13.16b, v13.16b, v3.16b
+	eor		v14.16b, v14.16b, v4.16b
+	eor		v15.16b, v15.16b, v5.16b
+	.endm
+
+	/*
 	 * ce_aes_xts_encrypt_pretw(u8 out[], u8 const in[], u32 const rk1[],
 	 *			    int rounds, int sector_bytes,
 	 *			    u8 const tweaks[], int n_sectors)
@@ -233,7 +303,8 @@ SYM_FUNC_END(aes_decrypt_block8x)
 	 * Preconditions: sector_bytes > 0 && (sector_bytes & 127) == 0,
 	 * n_sectors > 0, and tweaks[0..n_sectors-1] hold pre-encrypted
 	 * 16-byte initial tweaks. Loads rk1 once across all n_sectors and
-	 * processes 8 blocks (128 bytes) per iteration.
+	 * processes 8 blocks (128 bytes) per iteration with parallel tweak
+	 * advancement.
 	 */
 SYM_FUNC_START(ce_aes_xts_encrypt_pretw)
 	frame_push	0
@@ -246,17 +317,14 @@ SYM_FUNC_START(ce_aes_xts_encrypt_pretw)
 .Lxts_enc_pretw_sector:
 	ld1		{v8.16b}, [x5], #16
 	mov		w9, w4
-	b		.Lxts_enc_pretw_8x
-.Lxts_enc_pretw_next:
-	next_tweak	v8, v8, v0
-.Lxts_enc_pretw_8x:
 	next_tweak	v9,  v8,  v0
 	next_tweak	v10, v9,  v0
 	next_tweak	v11, v10, v0
-	next_tweak	v12, v11, v0
-	next_tweak	v13, v12, v0
-	next_tweak	v14, v13, v0
-	next_tweak	v15, v14, v0
+	xts_mul_x4_4x	v12, v13, v14, v15, v8, v9, v10, v11
+	b		.Lxts_enc_pretw_8x
+.Lxts_enc_pretw_next:
+	xts_mul_x8_8x
+.Lxts_enc_pretw_8x:
 	prfm		pldl1strm, [x1, #256]
 	ld1		{v0.16b-v3.16b}, [x1], #64
 	ld1		{v4.16b-v7.16b}, [x1], #64
@@ -279,7 +347,6 @@ SYM_FUNC_START(ce_aes_xts_encrypt_pretw)
 	eor		v7.16b, v7.16b, v15.16b
 	st1		{v0.16b-v3.16b}, [x0], #64
 	st1		{v4.16b-v7.16b}, [x0], #64
-	mov		v8.16b, v15.16b
 	subs		w9, w9, #128
 	bgt		.Lxts_enc_pretw_next
 	subs		w6, w6, #1
@@ -303,17 +370,14 @@ SYM_FUNC_START(ce_aes_xts_decrypt_pretw)
 .Lxts_dec_pretw_sector:
 	ld1		{v8.16b}, [x5], #16
 	mov		w9, w4
-	b		.Lxts_dec_pretw_8x
-.Lxts_dec_pretw_next:
-	next_tweak	v8, v8, v0
-.Lxts_dec_pretw_8x:
 	next_tweak	v9,  v8,  v0
 	next_tweak	v10, v9,  v0
 	next_tweak	v11, v10, v0
-	next_tweak	v12, v11, v0
-	next_tweak	v13, v12, v0
-	next_tweak	v14, v13, v0
-	next_tweak	v15, v14, v0
+	xts_mul_x4_4x	v12, v13, v14, v15, v8, v9, v10, v11
+	b		.Lxts_dec_pretw_8x
+.Lxts_dec_pretw_next:
+	xts_mul_x8_8x
+.Lxts_dec_pretw_8x:
 	prfm		pldl1strm, [x1, #256]
 	ld1		{v0.16b-v3.16b}, [x1], #64
 	ld1		{v4.16b-v7.16b}, [x1], #64
@@ -336,7 +400,6 @@ SYM_FUNC_START(ce_aes_xts_decrypt_pretw)
 	eor		v7.16b, v7.16b, v15.16b
 	st1		{v0.16b-v3.16b}, [x0], #64
 	st1		{v4.16b-v7.16b}, [x0], #64
-	mov		v8.16b, v15.16b
 	subs		w9, w9, #128
 	bgt		.Lxts_dec_pretw_next
 	subs		w6, w6, #1

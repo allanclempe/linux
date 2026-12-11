@@ -33,6 +33,10 @@ static bool inline_write_endio = true;
 module_param(inline_write_endio, bool, 0644);
 MODULE_PARM_DESC(inline_write_endio, "Finish sync direct data writes inline in sleepable task context");
 
+static bool inline_write_softirq = true;
+module_param(inline_write_softirq, bool, 0644);
+MODULE_PARM_DESC(inline_write_softirq, "Finish unsplit sync direct data writes inline in softirq context");
+
 static unsigned int async_csum_min_kb = 256;
 module_param(async_csum_min_kb, uint, 0644);
 MODULE_PARM_DESC(async_csum_min_kb, "Minimum write bio size in KiB for async checksum calculation");
@@ -468,16 +472,27 @@ static void btrfs_simple_end_io(struct bio *bio)
 
 	if (bio->bi_status)
 		btrfs_log_dev_io_error(bio, dev);
-	else if (in_task() && !irqs_disabled() && is_data_bbio(bbio)) {
+	else if (!irqs_disabled() && is_data_bbio(bbio)) {
 		if (bio_op(bio) == REQ_OP_READ &&
+		    in_task() &&
 		    READ_ONCE(inline_read_endio) &&
 		    btrfs_try_inline_read_endio(bbio))
 			return;
 		if (bio_op(bio) == REQ_OP_WRITE &&
-		    READ_ONCE(inline_write_endio) &&
 		    bbio->sync_direct_write && !bio_is_zone_append(bio)) {
-			btrfs_bio_end_io(bbio, BLK_STS_OK);
-			return;
+			if (in_task() && READ_ONCE(inline_write_endio)) {
+				btrfs_bio_end_io(bbio, BLK_STS_OK);
+				return;
+			}
+			if (!in_hardirq() &&
+			    READ_ONCE(inline_write_softirq) &&
+			    bbio->bio.bi_pool != &btrfs_clone_bioset &&
+			    atomic_read_acquire(&bbio->pending_ios) == 1 &&
+			    READ_ONCE(bbio->status) == BLK_STS_OK &&
+			    bbio_has_ordered_extent(bbio)) {
+				btrfs_dio_end_io_inline(bbio);
+				return;
+			}
 		}
 	}
 

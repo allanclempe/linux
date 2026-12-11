@@ -283,6 +283,10 @@ static bool pcore_wq = true;
 module_param(pcore_wq, bool, 0644);
 MODULE_PARM_DESC(pcore_wq, "Dispatch bulk kcryptd work across per-CPU high-priority P-core workqueue");
 
+static bool pcore_prefer_idle = true;
+module_param(pcore_prefer_idle, bool, 0644);
+MODULE_PARM_DESC(pcore_prefer_idle, "Prefer idle P-cores when dispatching bulk kcryptd work");
+
 static bool remote_cluster_write = true;
 module_param(remote_cluster_write, bool, 0644);
 MODULE_PARM_DESC(remote_cluster_write, "Prefer P-cores outside caller cache cluster for bulk write encryption");
@@ -2395,33 +2399,49 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 		if (READ_ONCE(pcore_wq) && cc->pcore_queue && cc->nr_pcores) {
 			unsigned int nr = cc->nr_pcores;
 			unsigned int cur = raw_smp_processor_id();
+			int cur_cluster = topology_cluster_id(cur);
 			bool prefer_remote = (bio_data_dir(io->base_bio) == WRITE) &&
 					     READ_ONCE(remote_cluster_write);
+			bool prefer_idle = READ_ONCE(pcore_prefer_idle);
+			unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
 			unsigned int cpu = cur;
+			unsigned int fallback_remote = cur;
+			unsigned int fallback_idle = cur;
+			unsigned int fallback_any = cur;
 			unsigned int tries;
 
 			for (tries = 0; tries < nr; tries++) {
-				unsigned int idx = atomic_fetch_inc_relaxed(&cc->pcore_rr);
-				unsigned int cand = cc->pcore_cpus[idx % nr];
+				unsigned int cand = cc->pcore_cpus[(start + tries) % nr];
+				bool is_remote;
+				bool is_idle;
 
 				if (nr > 1 && cand == cur)
 					continue;
-				if (prefer_remote &&
-				    topology_cluster_id(cand) == topology_cluster_id(cur))
+				if (!cpu_online(cand))
 					continue;
-				if (cpu_online(cand)) {
+
+				is_remote = !prefer_remote ||
+					    topology_cluster_id(cand) != cur_cluster;
+				is_idle = !prefer_idle || idle_cpu(cand);
+
+				if (is_remote && is_idle) {
 					cpu = cand;
 					break;
 				}
+				if (is_idle && fallback_idle == cur)
+					fallback_idle = cand;
+				if (is_remote && fallback_remote == cur)
+					fallback_remote = cand;
+				if (fallback_any == cur)
+					fallback_any = cand;
 			}
-			if (cpu == cur && nr > 1) {
-				unsigned int idx = atomic_fetch_inc_relaxed(&cc->pcore_rr);
-				unsigned int cand = cc->pcore_cpus[idx % nr];
-
-				if (cand == cur)
-					cand = cc->pcore_cpus[(idx + 1) % nr];
-				if (cpu_online(cand))
-					cpu = cand;
+			if (cpu == cur) {
+				if (fallback_idle != cur)
+					cpu = fallback_idle;
+				else if (fallback_remote != cur)
+					cpu = fallback_remote;
+				else if (fallback_any != cur)
+					cpu = fallback_any;
 			}
 			if (likely(cpu_online(cpu))) {
 				INIT_WORK(&io->work, kcryptd_crypt);

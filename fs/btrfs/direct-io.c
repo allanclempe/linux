@@ -34,6 +34,14 @@ static unsigned int dio_poll_write_sleep_us = 0;
 module_param(dio_poll_write_sleep_us, uint, 0644);
 MODULE_PARM_DESC(dio_poll_write_sleep_us, "Initial sleep in microseconds before polling sync direct writes");
 
+static bool dio_poll_reads = true;
+module_param(dio_poll_reads, bool, 0644);
+MODULE_PARM_DESC(dio_poll_reads, "Enable hybrid polling for sync direct reads");
+
+static bool dio_poll_writes = false;
+module_param(dio_poll_writes, bool, 0644);
+MODULE_PARM_DESC(dio_poll_writes, "Enable hybrid polling for sync direct writes");
+
 struct btrfs_dio_data {
 	loff_t old_isize;
 	struct extent_changeset *data_reserved;
@@ -814,6 +822,18 @@ static void btrfs_dio_end_io(struct btrfs_bio *bbio)
 	iomap_dio_bio_end_io(bio);
 }
 
+void btrfs_dio_end_io_inline(struct btrfs_bio *bbio)
+{
+	struct btrfs_dio_private *dip =
+		container_of(bbio, struct btrfs_dio_private, bbio);
+	struct btrfs_ordered_extent *ordered = bbio->ordered;
+	struct bio *bio = &bbio->bio;
+
+	btrfs_finish_ordered_extent_put(ordered, dip->file_offset, dip->bytes);
+	bio->bi_private = bbio->private;
+	iomap_dio_bio_end_io(bio);
+}
+
 static int btrfs_extract_ordered_extent(struct btrfs_bio *bbio,
 					struct btrfs_ordered_extent *ordered)
 {
@@ -919,6 +939,8 @@ static bool btrfs_dio_poll_cfg(const struct kiocb *iocb, size_t size,
 	struct btrfs_device *dev;
 
 	if (!min_kb || !max_us || size < (size_t)min_kb * SZ_1K)
+		return false;
+	if (is_write ? !READ_ONCE(dio_poll_writes) : !READ_ONCE(dio_poll_reads))
 		return false;
 	fs_info = BTRFS_I(file_inode(iocb->ki_filp))->root->fs_info;
 	if (fs_info->fs_devices->num_devices != 1)
