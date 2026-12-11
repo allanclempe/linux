@@ -514,7 +514,14 @@ static int btrfs_dio_iomap_begin(struct inode *inode, loff_t start,
 		}
 	}
 
-	memset(dio_data, 0, sizeof(*dio_data));
+	{
+		bool sync_read = dio_data->sync_direct_read;
+		bool sync_write = dio_data->sync_direct_write;
+
+		memset(dio_data, 0, sizeof(*dio_data));
+		dio_data->sync_direct_read = sync_read;
+		dio_data->sync_direct_write = sync_write;
+	}
 
 	/*
 	 * We always try to allocate data space and must do it before locking

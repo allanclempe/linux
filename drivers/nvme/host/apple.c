@@ -1672,11 +1672,11 @@ static irqreturn_t apple_nvme_irq(int irq, void *data)
 	WRITE_ONCE(anv->polled_cqes, false);
 	/*
 	 * The CQ keeps its interrupt when the queue is also polled, and a
-	 * poller usually reaps the entry before this handler runs. Skip the
-	 * late-CQE wait only when no interrupt-driven or admin command is in
-	 * flight, and still claim the interrupt if a poller reaped entries.
+	 * poller usually reaps the entry before this handler runs. If a poller
+	 * already reaped completions since the last IRQ, claim the interrupt
+	 * immediately rather than spinning in hardirq for late CQEs.
 	 */
-	if (!handled && (anv->irq_inflight || !polled))
+	if (!handled && !polled)
 		handled = apple_nvme_wait_late_cqe(anv, &iob, &direct);
 	if (!handled && polled)
 		handled = true;

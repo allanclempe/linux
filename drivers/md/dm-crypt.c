@@ -167,6 +167,10 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
+	struct workqueue_struct *pcore_queue;
+	unsigned int *pcore_cpus;
+	unsigned int nr_pcores;
+	atomic_t pcore_rr;
 	unsigned int bulk_util_min;
 	bool fast_xts;
 	bool nonrot;
@@ -276,7 +280,7 @@ MODULE_PARM_DESC(bulk_pcore_hint, "Request capacity floor above smallest cores f
 
 static bool pcore_wq = true;
 module_param(pcore_wq, bool, 0644);
-MODULE_PARM_DESC(pcore_wq, "Restrict unbound kcryptd workqueue to higher-capacity CPUs on heterogeneous systems");
+MODULE_PARM_DESC(pcore_wq, "Dispatch bulk kcryptd work across per-CPU high-priority P-core workqueue");
 
 static bool split_read_nomerge = false;
 module_param(split_read_nomerge, bool, 0644);
@@ -2355,11 +2359,29 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	if (cc->bulk_util_min && READ_ONCE(bulk_pcore_hint) &&
-	    io->base_bio->bi_iter.bi_size > PAGE_SIZE)
-		INIT_WORK(&io->work, kcryptd_bulk_crypt);
-	else
-		INIT_WORK(&io->work, kcryptd_crypt);
+	if (io->base_bio->bi_iter.bi_size > PAGE_SIZE) {
+		if (READ_ONCE(pcore_wq) && cc->pcore_queue && cc->nr_pcores) {
+			unsigned int nr = cc->nr_pcores;
+			unsigned int cur = raw_smp_processor_id();
+			unsigned int idx = atomic_fetch_inc_relaxed(&cc->pcore_rr);
+			unsigned int cpu;
+
+			if (nr > 1 && cc->pcore_cpus[idx % nr] == cur)
+				idx = atomic_fetch_inc_relaxed(&cc->pcore_rr);
+			cpu = cc->pcore_cpus[idx % nr];
+			if (likely(cpu_online(cpu))) {
+				INIT_WORK(&io->work, kcryptd_crypt);
+				queue_work_on(cpu, cc->pcore_queue, &io->work);
+				return;
+			}
+		}
+		if (cc->bulk_util_min && READ_ONCE(bulk_pcore_hint)) {
+			INIT_WORK(&io->work, kcryptd_bulk_crypt);
+			queue_work(cc->crypt_queue, &io->work);
+			return;
+		}
+	}
+	INIT_WORK(&io->work, kcryptd_crypt);
 	queue_work(cc->crypt_queue, &io->work);
 }
 
@@ -2815,6 +2837,9 @@ static void crypt_dtr(struct dm_target *ti)
 		destroy_workqueue(cc->io_queue);
 	if (cc->crypt_queue)
 		destroy_workqueue(cc->crypt_queue);
+	if (cc->pcore_queue)
+		destroy_workqueue(cc->pcore_queue);
+	kfree(cc->pcore_cpus);
 
 	if (cc->workqueue_id)
 		ida_free(&workqueue_ida, cc->workqueue_id);
@@ -3332,13 +3357,13 @@ static unsigned int crypt_bulk_util_min(struct crypt_config *cc)
 	return smallest + 1;
 }
 
-static void crypt_apply_pcore_wq_attrs(struct crypt_config *cc)
+static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
+				int wq_id)
 {
 	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
-	struct workqueue_attrs *attrs;
-	unsigned int cpu;
+	unsigned int cpu, count = 0, idx = 0;
 
-	if (!READ_ONCE(pcore_wq) || test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
+	if (test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
 		return;
 
 	for_each_possible_cpu(cpu) {
@@ -3350,18 +3375,33 @@ static void crypt_apply_pcore_wq_attrs(struct crypt_config *cc)
 	if (smallest >= largest)
 		return;
 
-	attrs = alloc_workqueue_attrs();
-	if (!attrs)
-		return;
-
-	cpumask_clear(attrs->cpumask);
 	for_each_possible_cpu(cpu) {
 		if (arch_scale_cpu_capacity(cpu) > smallest)
-			cpumask_set_cpu(cpu, attrs->cpumask);
+			count++;
 	}
-	if (!cpumask_empty(attrs->cpumask))
-		apply_workqueue_attrs(cc->crypt_queue, attrs);
-	free_workqueue_attrs(attrs);
+	if (!count)
+		return;
+
+	cc->pcore_cpus = kcalloc(count, sizeof(*cc->pcore_cpus), GFP_KERNEL);
+	if (!cc->pcore_cpus)
+		return;
+
+	for_each_possible_cpu(cpu) {
+		if (arch_scale_cpu_capacity(cpu) > smallest)
+			cc->pcore_cpus[idx++] = cpu;
+	}
+
+	cc->pcore_queue = alloc_workqueue("kcryptd_pc-%s-%d",
+					  WQ_MEM_RECLAIM | WQ_PERCPU |
+					  WQ_HIGHPRI | WQ_CPU_INTENSIVE,
+					  0, devname, wq_id);
+	if (!cc->pcore_queue) {
+		kfree(cc->pcore_cpus);
+		cc->pcore_cpus = NULL;
+		return;
+	}
+	cc->nr_pcores = count;
+	atomic_set(&cc->pcore_rr, 0);
 }
 
 /*
@@ -3583,7 +3623,7 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
 	cc->bulk_util_min = crypt_bulk_util_min(cc);
-	crypt_apply_pcore_wq_attrs(cc);
+	crypt_init_pcore_wq(cc, devname, wq_id);
 
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
