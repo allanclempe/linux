@@ -4426,6 +4426,7 @@ static int apple_nvme_suspend(struct device *dev)
 		if (ret && anv->fw_sleep_idled) {
 			anv->fw_sleep_idled = false;
 			WRITE_ONCE(anv->fw_sleep_restart, true);
+			apple_nvme_start_late_cqe_timer(anv);
 			nvme_reset_ctrl(&anv->ctrl);
 		}
 	}

@@ -182,6 +182,7 @@ struct crypt_config {
 	struct workqueue_struct *crypt_queue;
 	struct kcryptd_pcore_worker *pcore_workers;
 	unsigned int nr_pcores;
+	unsigned long pcore_min_cap;
 	atomic_t pcore_rr;
 	unsigned int bulk_util_min;
 	bool fast_xts;
@@ -2504,6 +2505,8 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 					continue;
 				if (!cpu_online(cand))
 					continue;
+				if (arch_scale_cpu_capacity(cand) < cc->pcore_min_cap)
+					continue;
 
 				is_remote = !prefer_remote ||
 					    topology_cluster_id(cand) != cur_cluster;
@@ -3638,6 +3641,7 @@ static void crypt_init_pcore_wq(struct crypt_config *cc, const char *devname,
 	 * such as Apple M5 Pro/Max (cap 754 + 1024).
 	 */
 	min_cap = DIV_ROUND_UP(largest * 2, 3);
+	cc->pcore_min_cap = min_cap;
 
 	for_each_possible_cpu(cpu) {
 		if (arch_scale_cpu_capacity(cpu) >= min_cap)
