@@ -8,8 +8,10 @@
  * This file is released under the GPL.
  */
 
+#include <linux/arch_topology.h>
 #include <linux/completion.h>
 #include <linux/err.h>
+#include <linux/highmem.h>
 #include <linux/module.h>
 #include <linux/hex.h>
 #include <linux/init.h>
@@ -28,6 +30,7 @@
 #include <linux/backing-dev.h>
 #include <linux/atomic.h>
 #include <linux/scatterlist.h>
+#include <linux/sched/topology.h>
 #include <linux/rbtree.h>
 #include <linux/ctype.h>
 #include <asm/page.h>
@@ -82,6 +85,7 @@ struct dm_crypt_io {
 	struct bio *base_bio;
 	u8 *integrity_metadata;
 	bool integrity_metadata_from_pool:1;
+	bool direct_write_submit:1;
 
 	struct work_struct work;
 
@@ -164,6 +168,9 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
+	unsigned int bulk_util_min;
+	bool fast_xts;
+	bool nonrot;
 
 	spinlock_t write_thread_lock;
 	struct task_struct *write_thread;
@@ -255,6 +262,30 @@ MODULE_PARM_DESC(max_read_size, "Maximum size of a read request");
 static unsigned int max_write_size = 0;
 module_param(max_write_size, uint, 0644);
 MODULE_PARM_DESC(max_write_size, "Maximum size of a write request");
+
+static bool fast_xts = true;
+module_param(fast_xts, bool, 0644);
+MODULE_PARM_DESC(fast_xts, "Use batched ARM64 CE AES-XTS plain64 fast path");
+
+static bool ssd_direct_write = true;
+module_param(ssd_direct_write, bool, 0644);
+MODULE_PARM_DESC(ssd_direct_write, "Submit encrypted writes directly on non-rotational devices");
+
+static bool bulk_pcore_hint = true;
+module_param(bulk_pcore_hint, bool, 0644);
+MODULE_PARM_DESC(bulk_pcore_hint, "Request capacity floor above smallest cores for bulk kcryptd work");
+
+static bool inline_small_writes = true;
+module_param(inline_small_writes, bool, 0644);
+MODULE_PARM_DESC(inline_small_writes, "Encrypt small non-rotational writes inline in caller task context");
+
+static bool inline_bulk_writes = false;
+module_param(inline_bulk_writes, bool, 0644);
+MODULE_PARM_DESC(inline_bulk_writes, "Encrypt bulk non-rotational writes inline in caller task context");
+
+static bool no_read_wq_small = false;
+module_param(no_read_wq_small, bool, 0644);
+MODULE_PARM_DESC(no_read_wq_small, "Decrypt small reads without queuing to kcryptd workqueue");
 
 static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, bool no_split)
 {
@@ -1509,6 +1540,65 @@ static void crypt_free_req(struct crypt_config *cc, void *req, struct bio *base_
 		crypt_free_req_skcipher(cc, req, base_bio);
 }
 
+#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+static blk_status_t crypt_convert_fast_xts(struct crypt_config *cc,
+					   struct convert_context *ctx,
+					   bool atomic)
+{
+	struct crypto_skcipher *tfm = cc->cipher_tfm.tfms[0];
+	unsigned int sector_size = cc->sector_size;
+	unsigned int sector_step = sector_size >> SECTOR_SHIFT;
+	bool large_iv = test_bit(CRYPT_IV_LARGE_SECTORS, &cc->cipher_flags);
+	bool encrypt = (bio_data_dir(ctx->bio_in) == WRITE);
+	u64 iv_step = large_iv ? 1 : sector_step;
+
+	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
+		struct bio_vec bv_in = bio_iter_iovec(ctx->bio_in, ctx->iter_in);
+		struct bio_vec bv_out = bio_iter_iovec(ctx->bio_out, ctx->iter_out);
+		unsigned int chunk = min(bv_in.bv_len, bv_out.bv_len);
+		unsigned int n_sectors;
+		u64 iv_sector;
+		u8 *src_base, *dst_base;
+
+		chunk = round_down(chunk, sector_size);
+		if (unlikely(!chunk))
+			return BLK_STS_IOERR;
+
+		n_sectors = chunk / sector_size;
+		iv_sector = large_iv ? (ctx->cc_sector >> cc->sector_shift) :
+				       ctx->cc_sector;
+
+		src_base = kmap_local_page(bv_in.bv_page);
+		if (bv_in.bv_page == bv_out.bv_page) {
+			arm64_ce_aes_xts_plain64_crypt(tfm,
+					src_base + bv_out.bv_offset,
+					src_base + bv_in.bv_offset,
+					chunk, sector_size, iv_sector,
+					iv_step, encrypt);
+		} else {
+			dst_base = kmap_local_page(bv_out.bv_page);
+			arm64_ce_aes_xts_plain64_crypt(tfm,
+					dst_base + bv_out.bv_offset,
+					src_base + bv_in.bv_offset,
+					chunk, sector_size, iv_sector,
+					iv_step, encrypt);
+			kunmap_local(dst_base);
+		}
+		kunmap_local(src_base);
+
+		ctx->cc_sector += (u64)n_sectors * sector_step;
+		ctx->tag_offset += n_sectors;
+		bio_advance_iter(ctx->bio_in, &ctx->iter_in, chunk);
+		bio_advance_iter(ctx->bio_out, &ctx->iter_out, chunk);
+
+		if (!atomic && in_task())
+			cond_resched();
+	}
+
+	return BLK_STS_OK;
+}
+#endif
+
 /*
  * Encrypt / decrypt data from one bio to another one (can be the same one)
  */
@@ -1525,6 +1615,11 @@ static blk_status_t crypt_convert(struct crypt_config *cc,
 	 */
 	if (reset_pending)
 		atomic_set(&ctx->cc_pending, 1);
+
+#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	if (cc->fast_xts && READ_ONCE(fast_xts) && reset_pending)
+		return crypt_convert_fast_xts(cc, ctx, atomic);
+#endif
 
 	while (ctx->iter_in.bi_size && ctx->iter_out.bi_size) {
 
@@ -1727,6 +1822,7 @@ static void crypt_io_init(struct dm_crypt_io *io, struct crypt_config *cc,
 	io->ctx.r.req = NULL;
 	io->integrity_metadata = NULL;
 	io->integrity_metadata_from_pool = false;
+	io->direct_write_submit = false;
 	atomic_set(&io->io_pending, 0);
 }
 
@@ -1964,8 +2060,10 @@ static void kcryptd_crypt_write_io_submit(struct dm_crypt_io *io, int async)
 	/* crypt_convert should have filled the clone bio */
 	BUG_ON(io->ctx.iter_out.bi_size);
 
-	if ((likely(!async) && test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags)) ||
-	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags)) {
+	if ((likely(!async) && (test_bit(DM_CRYPT_NO_OFFLOAD, &cc->flags) ||
+				(READ_ONCE(ssd_direct_write) && cc->nonrot))) ||
+	    test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags) ||
+	    io->direct_write_submit) {
 		dm_submit_bio_remap(io->base_bio, clone);
 		return;
 	}
@@ -2068,7 +2166,7 @@ static void kcryptd_crypt_write_convert(struct dm_crypt_io *io)
 
 	crypt_inc_pending(io);
 	r = crypt_convert(cc, ctx,
-			  test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags), true);
+			  test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags) || !in_task(), true);
 	/*
 	 * Crypto API backlogged the request, because its queue was full
 	 * and we're in softirq context, so continue from a workqueue
@@ -2137,13 +2235,13 @@ static void kcryptd_crypt_read_convert(struct dm_crypt_io *io)
 
 	if (io->ctx.aead_recheck) {
 		r = crypt_convert(cc, &io->ctx,
-				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags), true);
+				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) || !in_task(), true);
 	} else {
 		crypt_convert_init(cc, &io->ctx, io->base_bio, io->base_bio,
 				   io->sector);
 
 		r = crypt_convert(cc, &io->ctx,
-				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags), true);
+				  test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) || !in_task(), true);
 	}
 	/*
 	 * Crypto API backlogged the request, because its queue was full
@@ -2229,12 +2327,30 @@ static void kcryptd_crypt(struct work_struct *work)
 		kcryptd_crypt_write_convert(io);
 }
 
+static void kcryptd_bulk_crypt(struct work_struct *work)
+{
+	struct dm_crypt_io *io = container_of(work, struct dm_crypt_io, work);
+	unsigned int previous = sched_util_min_scope_enter(io->cc->bulk_util_min);
+
+	if (bio_data_dir(io->base_bio) == READ)
+		kcryptd_crypt_read_convert(io);
+	else
+		kcryptd_crypt_write_convert(io);
+	sched_util_min_scope_exit(previous);
+}
+
 static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
+	bool is_read = (bio_data_dir(io->base_bio) == READ);
+	bool bypass_wq =
+		(is_read && (test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags) ||
+			     (READ_ONCE(no_read_wq_small) && cc->fast_xts &&
+			      io->base_bio->bi_iter.bi_size <= SZ_16K))) ||
+		(!is_read && (test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags) ||
+			      io->direct_write_submit));
 
-	if ((bio_data_dir(io->base_bio) == READ && test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags)) ||
-	    (bio_data_dir(io->base_bio) == WRITE && test_bit(DM_CRYPT_NO_WRITE_WORKQUEUE, &cc->flags))) {
+	if (bypass_wq) {
 		/*
 		 * in_hardirq(): Crypto API's skcipher_walk_first() refuses to work in hard IRQ context.
 		 * irqs_disabled(): the kernel may run some IO completion from the idle thread, but
@@ -2250,7 +2366,11 @@ static void kcryptd_queue_crypt(struct dm_crypt_io *io)
 		}
 	}
 
-	INIT_WORK(&io->work, kcryptd_crypt);
+	if (cc->bulk_util_min && READ_ONCE(bulk_pcore_hint) &&
+	    io->base_bio->bi_iter.bi_size > PAGE_SIZE)
+		INIT_WORK(&io->work, kcryptd_bulk_crypt);
+	else
+		INIT_WORK(&io->work, kcryptd_crypt);
 	queue_work(cc->crypt_queue, &io->work);
 }
 
@@ -3176,6 +3296,72 @@ static int crypt_report_zones(struct dm_target *ti,
 #define crypt_report_zones NULL
 #endif
 
+static bool crypt_can_fast_xts(struct crypt_config *cc)
+{
+#if IS_REACHABLE(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
+	struct crypto_tfm *tfm;
+
+	if (crypt_integrity_aead(cc) || cc->tuple_size ||
+	    cc->tfms_count != 1 || cc->iv_gen_ops != &crypt_iv_plain64_ops ||
+	    test_bit(CRYPT_ENCRYPT_PREPROCESS, &cc->cipher_flags) ||
+	    cc->iv_size != AES_BLOCK_SIZE ||
+	    (cc->sector_size & (AES_BLOCK_SIZE - 1)))
+		return false;
+
+	tfm = crypto_skcipher_tfm(cc->cipher_tfm.tfms[0]);
+	return !crypto_tfm_is_async(tfm) &&
+	       !strcmp(crypto_tfm_alg_driver_name(tfm), "xts-aes-ce");
+#else
+	return false;
+#endif
+}
+
+static unsigned int crypt_bulk_util_min(struct crypt_config *cc)
+{
+	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+	unsigned int cpu, i;
+
+	if (!IS_ENABLED(CONFIG_UCLAMP_TASK) || crypt_integrity_aead(cc) ||
+	    test_bit(DM_CRYPT_SAME_CPU, &cc->flags))
+		return 0;
+
+	for (i = 0; i < cc->tfms_count; i++)
+		if (crypto_tfm_is_async(crypto_skcipher_tfm(cc->cipher_tfm.tfms[i])))
+			return 0;
+
+	for_each_possible_cpu(cpu) {
+		unsigned long capacity = arch_scale_cpu_capacity(cpu);
+
+		smallest = min(smallest, capacity);
+		largest = max(largest, capacity);
+	}
+
+	if (smallest >= largest || smallest >= SCHED_CAPACITY_SCALE)
+		return 0;
+
+	sched_util_min_scope_prepare();
+	return smallest + 1;
+}
+
+static bool crypt_can_inline_write(struct crypt_config *cc, struct bio *bio)
+{
+	unsigned int sz = bio->bi_iter.bi_size;
+
+	if (!cc->fast_xts || !cc->nonrot ||
+	    bio_op(bio) != REQ_OP_WRITE ||
+	    (bio->bi_opf & (REQ_FUA | REQ_PREFLUSH | REQ_ATOMIC | REQ_META |
+			    REQ_NOWAIT | REQ_SWAP)) ||
+	    !in_task() || irqs_disabled() ||
+	    (current->flags & (PF_MEMALLOC | PF_WQ_WORKER)))
+		return false;
+
+	if (sz <= SZ_16K && READ_ONCE(inline_small_writes))
+		return true;
+	if (sz >= SZ_64K && READ_ONCE(inline_bulk_writes))
+		return true;
+	return false;
+}
+
 /*
  * Construct an encryption mapping:
  * <cipher> [<key>|:<key_size>:<user|logon>:<key_description>] <iv_offset> <dev_path> <start>
@@ -3392,6 +3578,10 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		goto bad;
 	}
 
+	cc->fast_xts = crypt_can_fast_xts(cc);
+	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
+	cc->bulk_util_min = crypt_bulk_util_min(cc);
+
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
 
@@ -3505,8 +3695,10 @@ static int crypt_map(struct dm_target *ti, struct bio *bio)
 	if (bio_data_dir(io->base_bio) == READ) {
 		if (kcryptd_io_read(io, CRYPT_MAP_READ_GFP))
 			kcryptd_queue_read(io);
-	} else
+	} else {
+		io->direct_write_submit = crypt_can_inline_write(cc, bio);
 		kcryptd_queue_crypt(io);
+	}
 
 	return DM_MAPIO_SUBMITTED;
 }

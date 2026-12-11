@@ -6,6 +6,7 @@
 
 #include <linux/blk_types.h>
 #include <linux/bio.h>
+#include <linux/moduleparam.h>
 #include "bio.h"
 #include "ctree.h"
 #include "volumes.h"
@@ -15,6 +16,18 @@
 #include "zoned.h"
 #include "file-item.h"
 #include "raid-stripe-tree.h"
+
+static unsigned int verify_read_part_kb = 128;
+module_param(verify_read_part_kb, uint, 0644);
+MODULE_PARM_DESC(verify_read_part_kb, "Split verified data reads into chunks of this size in KiB (0 disables)");
+
+static bool inline_read_endio = true;
+module_param(inline_read_endio, bool, 0644);
+MODULE_PARM_DESC(inline_read_endio, "Verify data read checksums inline in sleepable task context");
+
+static unsigned int async_csum_min_kb = 512;
+module_param(async_csum_min_kb, uint, 0644);
+MODULE_PARM_DESC(async_csum_min_kb, "Minimum write bio size in KiB for async checksum calculation");
 
 static struct bio_set btrfs_bioset;
 static struct bio_set btrfs_clone_bioset;
@@ -396,6 +409,46 @@ static void simple_end_io_work(struct work_struct *work)
 	btrfs_bio_end_io(bbio, bbio->bio.bi_status);
 }
 
+static bool btrfs_try_inline_read_endio(struct btrfs_bio *bbio)
+{
+	struct btrfs_inode *inode = bbio->inode;
+	struct btrfs_fs_info *fs_info = inode->root->fs_info;
+	const u32 sectorsize = fs_info->sectorsize;
+	const u32 step = min(sectorsize, PAGE_SIZE);
+	const u32 nr_steps = sectorsize / step;
+	struct bvec_iter iter = bbio->saved_iter;
+	phys_addr_t paddrs[BTRFS_MAX_BLOCKSIZE / PAGE_SIZE];
+	phys_addr_t paddr;
+	u32 offset = 0;
+
+	if (bbio->bio.bi_pool == &btrfs_repair_bioset ||
+	    btrfs_is_data_reloc_root(inode->root))
+		return false;
+
+	if (bbio->csum) {
+		btrfs_bio_for_each_block(paddr, &bbio->bio, &iter, step) {
+			paddrs[(offset / step) % nr_steps] = paddr;
+			offset += step;
+
+			if (IS_ALIGNED(offset, sectorsize)) {
+				u8 csum[BTRFS_CSUM_SIZE];
+				const u8 *expected = bbio->csum +
+					((offset - sectorsize) >> fs_info->sectorsize_bits) *
+					fs_info->csum_size;
+
+				btrfs_calculate_block_csum_pages(fs_info, paddrs, csum);
+				if (unlikely(memcmp(csum, expected, fs_info->csum_size) != 0))
+					return false;
+			}
+		}
+		if (bbio->csum != bbio->csum_inline)
+			kvfree(bbio->csum);
+	}
+
+	btrfs_bio_end_io(bbio, BLK_STS_OK);
+	return true;
+}
+
 static void btrfs_simple_end_io(struct bio *bio)
 {
 	struct btrfs_bio *bbio = btrfs_bio(bio);
@@ -406,6 +459,10 @@ static void btrfs_simple_end_io(struct bio *bio)
 
 	if (bio->bi_status)
 		btrfs_log_dev_io_error(bio, dev);
+	else if (READ_ONCE(inline_read_endio) && in_task() && !irqs_disabled() &&
+		 bio_op(bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+		 btrfs_try_inline_read_endio(bbio))
+		return;
 
 	INIT_WORK(&bbio->end_io_work, simple_end_io_work);
 	queue_work(btrfs_end_io_wq(fs_info, bio), &bbio->end_io_work);
@@ -605,6 +662,9 @@ static void btrfs_submit_bio(struct bio *bio, struct btrfs_io_context *bioc,
 
 static int btrfs_bio_csum(struct btrfs_bio *bbio)
 {
+	unsigned int min_kb = READ_ONCE(async_csum_min_kb);
+	u64 min_bytes = min_kb ? (u64)min_kb * SZ_1K : BTRFS_ASYNC_CSUM_MIN_SIZE;
+
 	if (bbio->bio.bi_opf & REQ_META)
 		return btree_csum_one_bio(bbio);
 	/*
@@ -612,8 +672,7 @@ static int btrfs_bio_csum(struct btrfs_bio *bbio)
 	 * (stable writes for buffered I/O, bounce buffers for direct I/O), so
 	 * the checksum can be generated in parallel with the device write.
 	 */
-	return btrfs_csum_one_bio(bbio,
-			bbio->bio.bi_iter.bi_size >= BTRFS_ASYNC_CSUM_MIN_SIZE);
+	return btrfs_csum_one_bio(bbio, bbio->bio.bi_iter.bi_size >= min_bytes);
 }
 
 /*
@@ -772,6 +831,17 @@ static u64 btrfs_append_map_length(struct btrfs_bio *bbio, u64 map_length)
 	return map_length;
 }
 
+static bool btrfs_read_needs_verify(const struct btrfs_bio *bbio)
+{
+	const struct btrfs_inode *inode = bbio->inode;
+
+	return bio_op(&bbio->bio) == REQ_OP_READ && is_data_bbio(bbio) &&
+	       !(bbio->bio.bi_opf & REQ_RAHEAD) &&
+	       !bbio->is_scrub && !(inode->flags & BTRFS_INODE_NODATASUM) &&
+	       !test_bit(BTRFS_FS_STATE_NO_DATA_CSUMS,
+			 &inode->root->fs_info->fs_state);
+}
+
 static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 {
 	struct btrfs_inode *inode = bbio->inode;
@@ -782,6 +852,7 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	u64 map_length = length;
 	struct btrfs_io_context *bioc = NULL;
 	struct btrfs_io_stripe smap;
+	bool separate_read = false;
 	blk_status_t status;
 	int ret;
 
@@ -812,6 +883,23 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 	map_length = min(map_length, length);
 	if (bbio->can_use_append)
 		map_length = btrfs_append_map_length(bbio, map_length);
+	{
+		unsigned int part_kb = READ_ONCE(verify_read_part_kb);
+		u64 part_bytes = (u64)part_kb * SZ_1K;
+
+		if (part_bytes >= fs_info->sectorsize &&
+		    btrfs_read_needs_verify(bbio)) {
+			if (map_length > part_bytes) {
+				map_length = part_bytes;
+				if (bbio->sync_direct_read) {
+					bbio->split_verify_read = true;
+					separate_read = true;
+				}
+			} else if (bbio->split_verify_read) {
+				separate_read = true;
+			}
+		}
+	}
 
 	if (map_length < length) {
 		struct btrfs_bio *split;
@@ -826,6 +914,8 @@ static bool btrfs_submit_chunk(struct btrfs_bio *bbio, int mirror_num)
 		bbio = split;
 		bio = &bbio->bio;
 	}
+	if (separate_read)
+		bio->bi_opf |= REQ_NOMERGE;
 
 	/*
 	 * Save the iter for the end_io handler and preload the checksums for

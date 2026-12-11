@@ -9,6 +9,7 @@
  * Copyright (c) 2015-2016 HGST, a Western Digital Company.
  */
 
+#include <linux/arch_topology.h>
 #include <linux/async.h>
 #include <linux/blk-crypto.h>
 #include <linux/blk-crypto-profile.h>
@@ -46,6 +47,7 @@
 #include <linux/soc/apple/sleep.h>
 #include <linux/suspend.h>
 #include <linux/reset.h>
+#include <linux/sched/topology.h>
 #include <linux/time64.h>
 
 #include "nvme.h"
@@ -3533,6 +3535,31 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 			       "nvme-apple", anv);
 	if (ret)
 		goto out_detach_genpd;
+
+	/* Prefer performance cores on heterogeneous Apple Silicon to avoid
+	 * E-core completion bottlenecks and cross-cluster softirq IPIs.
+	 */
+	{
+		unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0;
+		cpumask_t pcore_mask;
+		unsigned int cpu;
+
+		for_each_online_cpu(cpu) {
+			unsigned long cap = arch_scale_cpu_capacity(cpu);
+
+			smallest = min(smallest, cap);
+			largest = max(largest, cap);
+		}
+		if (smallest < largest) {
+			cpumask_clear(&pcore_mask);
+			for_each_online_cpu(cpu) {
+				if (arch_scale_cpu_capacity(cpu) > smallest)
+					cpumask_set_cpu(cpu, &pcore_mask);
+			}
+			if (!cpumask_empty(&pcore_mask))
+				irq_set_affinity(anv->irq, &pcore_mask);
+		}
+	}
 
 	/*
 	 * A post-M4 boot stage may leave RTKit fully running.  Prime the known

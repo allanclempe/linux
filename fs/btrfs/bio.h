@@ -95,6 +95,12 @@ struct btrfs_bio {
 	/* Whether the bio is written using zone append. */
 	bool can_use_append:1;
 
+	/* A synchronous direct reader is waiting for this submission. */
+	bool sync_direct_read:1;
+
+	/* This bio is part of a read split for parallel checksum verification. */
+	bool split_verify_read:1;
+
 	/*
 	 * This member must come last, bio_alloc_bioset will allocate enough
 	 * bytes for entire btrfs_bio but relies on bio being last.

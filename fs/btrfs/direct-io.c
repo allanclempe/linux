@@ -2,6 +2,7 @@
 
 #include <linux/fsverity.h>
 #include <linux/iomap.h>
+#include <linux/moduleparam.h>
 #include "ctree.h"
 #include "delalloc-space.h"
 #include "direct-io.h"
@@ -13,6 +14,10 @@
 #include "bio.h"
 #include "ordered-data.h"
 
+static unsigned int pipeline_write_kb = 256;
+module_param(pipeline_write_kb, uint, 0644);
+MODULE_PARM_DESC(pipeline_write_kb, "Chunk size in KiB for pipelined bounced direct writes (0 disables)");
+
 struct btrfs_dio_data {
 	loff_t old_isize;
 	struct extent_changeset *data_reserved;
@@ -20,6 +25,7 @@ struct btrfs_dio_data {
 	bool data_space_reserved;
 	bool nocow_done;
 	bool updated_isize;
+	bool sync_direct_read;
 };
 
 struct btrfs_dio_private {
@@ -832,6 +838,7 @@ static void btrfs_dio_submit_io(const struct iomap_iter *iter, struct bio *bio,
 
 	btrfs_bio_init(bbio, BTRFS_I(iter->inode), file_offset,
 		       btrfs_dio_end_io, bio->bi_private);
+	bbio->sync_direct_read = dio_data->sync_direct_read;
 
 	dip->file_offset = file_offset;
 	dip->bytes = bio->bi_iter.bi_size;
@@ -867,7 +874,19 @@ static const struct iomap_ops btrfs_dio_iomap_ops = {
 	.iomap_next             = btrfs_dio_iomap_next,
 };
 
+static size_t btrfs_pipeline_write_size(const struct iomap_iter *iter)
+{
+	const struct btrfs_dio_data *data = iter->private;
+	unsigned int kb = READ_ONCE(pipeline_write_kb);
+
+	if (!kb || !data->ordered ||
+	    !test_bit(BTRFS_ORDERED_REGULAR, &data->ordered->flags))
+		return 0;
+	return (size_t)kb * SZ_1K;
+}
+
 static const struct iomap_dio_ops btrfs_dio_ops = {
+	.pipeline_write_size	= btrfs_pipeline_write_size,
 	.submit_io		= btrfs_dio_submit_io,
 	.bio_set		= &btrfs_dio_bioset,
 };
@@ -875,7 +894,9 @@ static const struct iomap_dio_ops btrfs_dio_ops = {
 static ssize_t btrfs_dio_read(struct kiocb *iocb, struct iov_iter *iter,
 			      size_t done_before)
 {
-	struct btrfs_dio_data data = { 0 };
+	struct btrfs_dio_data data = {
+		.sync_direct_read = is_sync_kiocb(iocb),
+	};
 
 	return iomap_dio_rw(iocb, iter, &btrfs_dio_iomap_ops, &btrfs_dio_ops,
 			    IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED, &data, done_before);
@@ -905,13 +926,20 @@ static struct iomap_dio *btrfs_dio_write(struct kiocb *iocb, struct iov_iter *it
 {
 	struct btrfs_dio_data data = { 0 };
 	unsigned int dio_flags = IOMAP_DIO_PARTIAL | IOMAP_DIO_FSBLOCK_ALIGNED;
+	struct inode *inode = file_inode(iocb->ki_filp);
 
-	if (need_stable_write(BTRFS_I(file_inode(iocb->ki_filp)))) {
+	if (need_stable_write(BTRFS_I(inode))) {
 		/* For now no support for BOUNCE and NOWAIT direct write. */
 		if (iocb->ki_flags & IOCB_NOWAIT)
 			return ERR_PTR(-EAGAIN);
 
 		dio_flags |= IOMAP_DIO_BOUNCE;
+		if (READ_ONCE(pipeline_write_kb) && is_sync_kiocb(iocb) &&
+		    !(iocb->ki_flags & (IOCB_ATOMIC | IOCB_DSYNC | IOCB_SYNC |
+					IOCB_HIPRI | IOCB_APPEND)) &&
+		    !(BTRFS_I(inode)->flags & BTRFS_INODE_NODATASUM) &&
+		    iov_iter_count(iter) >= SZ_512K)
+			dio_flags |= IOMAP_DIO_PIPELINE_BOUNCE;
 	}
 
 	return __iomap_dio_rw(iocb, iter, &btrfs_dio_iomap_ops, &btrfs_dio_ops,
