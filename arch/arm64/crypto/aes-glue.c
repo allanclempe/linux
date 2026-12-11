@@ -678,7 +678,7 @@ void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
 	int rounds = 6 + ctx->key1.key_length / 4;
 	const u32 *rk1 = encrypt ? ctx->key1.key_enc : ctx->key1.key_dec;
 	const u32 *rk2 = ctx->key2.key_enc;
-	u8 tweaks[48 * AES_BLOCK_SIZE];
+	u8 tweaks[64 * AES_BLOCK_SIZE];
 	unsigned int s;
 
 	scoped_ksimd() {
@@ -688,7 +688,7 @@ void arm64_ce_aes_xts_plain64_crypt_segs(struct crypto_skcipher *tfm,
 			for (s = 0; s < nr_segs; s++)
 				total_sectors += segs[s].len / sector_size;
 
-			if (likely(total_sectors && total_sectors <= 48)) {
+			if (likely(total_sectors && total_sectors <= 64)) {
 				unsigned int i, off = 0;
 
 				for (i = 0; i < total_sectors; i++) {

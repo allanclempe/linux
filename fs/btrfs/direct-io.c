@@ -22,7 +22,7 @@ static unsigned int dio_poll_min_kb = 64;
 module_param(dio_poll_min_kb, uint, 0644);
 MODULE_PARM_DESC(dio_poll_min_kb, "Minimum sync direct I/O size in KiB for hybrid polling (0 disables)");
 
-static unsigned int dio_poll_max_us = 600;
+static unsigned int dio_poll_max_us = 1000;
 module_param(dio_poll_max_us, uint, 0644);
 MODULE_PARM_DESC(dio_poll_max_us, "Maximum hybrid poll time in microseconds for sync direct I/O");
 

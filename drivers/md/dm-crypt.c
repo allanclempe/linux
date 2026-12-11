@@ -287,13 +287,17 @@ static bool pcore_prefer_idle = true;
 module_param(pcore_prefer_idle, bool, 0644);
 MODULE_PARM_DESC(pcore_prefer_idle, "Prefer idle P-cores when dispatching bulk kcryptd work");
 
-static unsigned int pcore_util_min = SCHED_CAPACITY_SCALE;
+static unsigned int pcore_util_min = 0;
 module_param(pcore_util_min, uint, 0644);
 MODULE_PARM_DESC(pcore_util_min, "uclamp util_min hint for per-CPU P-core bulk kcryptd workers (0 disables)");
 
 static bool remote_cluster_write = false;
 module_param(remote_cluster_write, bool, 0644);
 MODULE_PARM_DESC(remote_cluster_write, "Prefer P-cores outside caller cache cluster for bulk write encryption");
+
+static bool remote_cluster_read = true;
+module_param(remote_cluster_read, bool, 0644);
+MODULE_PARM_DESC(remote_cluster_read, "Prefer remote-cluster idle P-cores first for bulk read decryption");
 
 static bool inline_poll_read = true;
 module_param(inline_poll_read, bool, 0644);
@@ -317,8 +321,10 @@ static unsigned get_max_request_sectors(struct dm_target *ti, struct bio *bio, b
 		val = min_not_zero(READ_ONCE(max_write_size),
 				   DM_CRYPT_DEFAULT_MAX_WRITE_SIZE);
 	} else {
-		val = min_not_zero(READ_ONCE(max_read_size),
-				   DM_CRYPT_DEFAULT_MAX_READ_SIZE);
+		val = READ_ONCE(max_read_size);
+		if (!val)
+			val = (cc->fast_xts && READ_ONCE(fast_xts)) ?
+				SZ_256K : DM_CRYPT_DEFAULT_MAX_READ_SIZE;
 	}
 
 	if (wrt || cc->used_tag_size)
@@ -2423,8 +2429,9 @@ static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 			unsigned int nr = cc->nr_pcores;
 			unsigned int cur = raw_smp_processor_id();
 			int cur_cluster = topology_cluster_id(cur);
-			bool prefer_remote = (bio_data_dir(io->base_bio) == WRITE) &&
-					     READ_ONCE(remote_cluster_write);
+			bool prefer_remote = (bio_data_dir(io->base_bio) == WRITE) ?
+					     READ_ONCE(remote_cluster_write) :
+					     READ_ONCE(remote_cluster_read);
 			bool prefer_idle = READ_ONCE(pcore_prefer_idle);
 			unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
 			unsigned int cpu = cur;
