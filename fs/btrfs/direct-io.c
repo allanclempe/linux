@@ -19,6 +19,10 @@ static unsigned int pipeline_write_kb = 256;
 module_param(pipeline_write_kb, uint, 0644);
 MODULE_PARM_DESC(pipeline_write_kb, "Chunk size in KiB for pipelined bounced direct writes (0 disables)");
 
+static unsigned int pipeline_write_head_kb = 64;
+module_param(pipeline_write_head_kb, uint, 0644);
+MODULE_PARM_DESC(pipeline_write_head_kb, "Smaller first chunk size in KiB to prime NVMe early on pipelined writes (0 disables)");
+
 static bool pipeline_write_nomerge = true;
 module_param(pipeline_write_nomerge, bool, 0644);
 MODULE_PARM_DESC(pipeline_write_nomerge, "Mark pipelined bounced direct writes REQ_NOMERGE");
@@ -57,6 +61,7 @@ struct btrfs_dio_data {
 	bool sync_direct_read;
 	bool sync_direct_write;
 	bool shared_ordered;
+	unsigned int pipe_chunks;
 	struct btrfs_bio *deferred_csum_bbio;
 };
 
@@ -969,6 +974,18 @@ static size_t btrfs_pipeline_write_size(const struct iomap_iter *iter)
 	    !test_bit(BTRFS_ORDERED_REGULAR, &data->ordered->flags))
 		return 0;
 	data->shared_ordered = true;
+	if (data->pipe_chunks++ == 0) {
+		unsigned int head_kb = READ_ONCE(pipeline_write_head_kb);
+
+		if (head_kb && head_kb < kb) {
+			u32 sectorsize = inode_to_fs_info(iter->inode)->sectorsize;
+			size_t head = round_down((size_t)head_kb * SZ_1K,
+						 sectorsize);
+
+			if (head >= sectorsize)
+				return head;
+		}
+	}
 	return (size_t)kb * SZ_1K;
 }
 
