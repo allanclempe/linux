@@ -1561,7 +1561,7 @@ static void isp_test_mlvnr_config_switch(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.exit_gain, 0);
 	KUNIT_EXPECT_EQ(test, cap.last_mlvnr.enter_fps, 30);
 	KUNIT_EXPECT_EQ(test, cap.sharpness_calls, 1);
-	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_MLVNR_SHARPNESS);
+	KUNIT_EXPECT_EQ(test, cap.last_sharpness.strength, ISP_DEFAULT_SHARPNESS);
 
 	/* Desk View passes its own frame rate to MLVNR rather than main's. */
 	isp->has_desk_view = true;
@@ -1867,6 +1867,57 @@ static void isp_test_fast_60fps_crop_and_mlvnr(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, trace->word[i][1], ISP_DEFAULT_SHARPNESS);
 }
 
+static void isp_test_h17_fes_auto_adjust_and_histogram(struct kunit *test)
+{
+	static const struct apple_isp_hw hw_legacy = {
+		.gen = ISP_GEN_T8103,
+		.fw_abi = ISP_FW_ABI_LEGACY,
+		.meta_size = ISP_META_SIZE_T8103,
+	};
+	struct apple_isp *isp = isp_test_nv12_alloc(test, ISP_IMX958_2224_01);
+	struct isp_test_nv12_trace *trace;
+	int fes_i, crop_i, sharp_i, hist_i;
+
+	isp->cmd_virt = kunit_kzalloc(test, 0x400, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, isp->cmd_virt);
+	trace = kunit_kzalloc(test, sizeof(*trace), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, trace);
+	test->priv = trace;
+
+	/* H17 NV12 enables FES auto-adjust before crop and arms histogram. */
+	isp->ane_set = true;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_TRUE(test, isp->histogram);
+	fes_i = isp_test_find(trace, CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE);
+	crop_i = isp_test_find(trace, CISP_CMD_CH_CROP_SCL1_SET);
+	KUNIT_ASSERT_GE(test, fes_i, 0);
+	KUNIT_ASSERT_GE(test, crop_i, 0);
+	KUNIT_EXPECT_LT(test, fes_i, crop_i);
+	KUNIT_EXPECT_EQ(test, trace->size[fes_i], 0x10);
+	KUNIT_EXPECT_EQ(test, trace->word[fes_i][0], 1U);
+	sharp_i = isp_test_find(trace, CISP_CMD_CH_SHARPNESS_SET);
+	KUNIT_ASSERT_GE(test, sharp_i, 0);
+	KUNIT_EXPECT_EQ(test, trace->word[sharp_i][1], ISP_DEFAULT_SHARPNESS);
+
+	/* Starting capture sends CISP_CMD_CH_HISTOGRAM_ENABLE once running. */
+	memset(trace, 0, sizeof(*trace));
+	KUNIT_EXPECT_EQ(test, apple_isp_start_capture(isp), 0);
+	hist_i = isp_test_find(trace, CISP_CMD_CH_HISTOGRAM_ENABLE);
+	KUNIT_ASSERT_GE(test, hist_i, 0);
+	KUNIT_EXPECT_EQ(test, trace->size[hist_i], 0x10);
+	KUNIT_EXPECT_EQ(test, trace->word[hist_i][0], 1U);
+
+	/* Legacy firmware skips FES auto-adjust and leaves histogram disarmed. */
+	memset(trace, 0, sizeof(*trace));
+	isp->hw = &hw_legacy;
+	isp->ane_set = false;
+	KUNIT_EXPECT_EQ(test, isp_ch_configure_capture(isp, 0), 0);
+	KUNIT_EXPECT_FALSE(test, isp->histogram);
+	KUNIT_EXPECT_LT(test,
+			isp_test_find(trace, CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE),
+			0);
+}
+
 static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_call_crop),
 	KUNIT_CASE(isp_test_call_crop_bounds),
@@ -1906,6 +1957,7 @@ static struct kunit_case isp_cam_test_cases[] = {
 	KUNIT_CASE(isp_test_desk_view_preset),
 	KUNIT_CASE(isp_test_desk_view_commands),
 	KUNIT_CASE(isp_test_fast_60fps_crop_and_mlvnr),
+	KUNIT_CASE(isp_test_h17_fes_auto_adjust_and_histogram),
 	{}
 };
 

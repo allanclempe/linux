@@ -18,7 +18,7 @@ struct coord {int x,y;};
 struct isp_preset {int index;struct coord crop_offset,crop_size,output_dim;unsigned short max_rate;};
 struct isp_format {struct isp_preset *preset;int strides[2];};
 struct hw {int fw_abi;bool lpdp;};
-struct apple_isp {struct hw *hw;int temporal_filter;unsigned int frame_rate;};
+struct apple_isp {struct hw *hw;int temporal_filter;unsigned int frame_rate;bool histogram;};
 static struct isp_preset preset;
 static struct isp_format fmt={.preset=&preset};
 static struct isp_format *isp_get_format(struct apple_isp *i,u32 ch){return &fmt;}
@@ -29,13 +29,13 @@ static void isp_ch_desk_view(struct apple_isp *i,u32 ch){}
 #define ISP_MBNR_MODE_DISABLE 0
 #define ISP_MBNR_MODE_ENABLE 1
 #define CHECK(x) do {if(!(x)){fprintf(stderr,"failed %d\\n",__LINE__);return 1;}}while(0)
-static int mbnr_mode,temporal_start,history,enable,disable,pools,fail_disable;
+static int mbnr_mode,temporal_start,history,enable,disable,pools,fail_disable,fes_auto;
 '''
 for constant in sorted(set(re.findall(r'\bCISP_\w+',body))):code+=f'#define {constant} 0\n'
 for name in names:
  if name=='isp_cmd_ch_mbnr_enable':
   code+='static int '+name+'(struct apple_isp *i,u32 ch,int a,int mode,int b){mbnr_mode=mode;return 0;}\n';continue
- effect={'isp_cmd_apple_ch_temporal_filter_start':'temporal_start++;','isp_cmd_apple_ch_motion_history_start':'history++;','isp_cmd_apple_ch_temporal_filter_enable':'enable++;','isp_cmd_apple_ch_temporal_filter_disable':'disable++;if(fail_disable)return -EIO;','isp_ch_configure_pools':'pools++;'}.get(name,'')
+ effect={'isp_cmd_apple_ch_temporal_filter_start':'temporal_start++;','isp_cmd_apple_ch_motion_history_start':'history++;','isp_cmd_apple_ch_temporal_filter_enable':'enable++;','isp_cmd_apple_ch_temporal_filter_disable':'disable++;if(fail_disable)return -EIO;','isp_ch_configure_pools':'pools++;','isp_cmd_ch_fes_output_size_auto_adjust_enable':'fes_auto++;'}.get(name,'')
  code+='static int '+name+'(struct apple_isp *i,...){'+effect+'return 0;}\n'
 code += 'static bool isp_is_p010(struct apple_isp *i){return false;}\n'
 code += 'static bool isp_stream_is_desk(struct apple_isp *i){return false;}\n'
@@ -48,12 +48,14 @@ code+=body+r'''
 int main(void){
  struct hw hw={0};struct apple_isp isp={.hw=&hw};
  for(int profile=0;profile<2;profile++){
-  temporal_start=history=enable=disable=pools=0;mbnr_mode=-1;
+  temporal_start=history=enable=disable=pools=fes_auto=0;mbnr_mode=-1;
   hw.fw_abi=profile;
   CHECK(!isp_ch_configure_capture(&isp,0));
   CHECK(mbnr_mode==1);
   CHECK(disable==0);
   CHECK(temporal_start==1);CHECK(history==1);CHECK(enable==1);CHECK(pools==1);
+  CHECK(fes_auto==profile);
+  CHECK(isp.histogram==(profile==1));
  }
  puts("PASS: legacy and H17 capture setup enable MBNR and start the temporal filter once");return 0;
 }

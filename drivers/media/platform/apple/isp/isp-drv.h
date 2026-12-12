@@ -590,6 +590,8 @@ struct apple_isp {
 	bool ane_failed;
 	/* Face detection was enabled for this stream and starts with it. */
 	bool face_detection;
+	/* Channel histogram collection starts once this H17 NV12 stream runs. */
+	bool histogram;
 	struct workqueue_struct *wq;
 
 	int num_ipc_chans;

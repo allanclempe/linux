@@ -1509,11 +1509,12 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
  * never leaves and has nothing to fade out. On the J616s in room light this
  * is as clean as with higher gain thresholds, which only take MLVNR away.
  *
- * With the noise gone, sharpen more than the firmware's 0x80: on the J616s
- * 0xc0 gives clearly crisper edges for little noise, 0xff turns gritty.
- * Without MLVNR the sharpening is mostly grain, so it stays as it is.
+ * With front-end scaler auto-adjust enabled on H17 NV12 capture, the
+ * firmware's neutral 0x80 sharpness already resolves finer detail than
+ * boosting to 0xc0 without auto-adjust, without amplifying dark ringing
+ * halos or frame-to-frame noise. Keep 0x80 explicitly on every MLVNR
+ * transition so resident firmware does not retain a stale value.
  */
-#define ISP_MLVNR_SHARPNESS 0xc0
 #define ISP_DEFAULT_SHARPNESS 0x80
 
 /*
@@ -1559,7 +1560,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 						     0);
 	if (err)
 		return err;
-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
+	return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
@@ -1710,6 +1711,14 @@ select_config:
 	err = isp_cmd_ch_buffer_recycle_start(isp, ch);
 	if (err)
 		return err;
+
+	isp->histogram = false;
+	if (h17 && !isp_is_p010(isp)) {
+		err = isp_cmd_ch_fes_output_size_auto_adjust_enable(isp, ch, 1);
+		if (err)
+			return err;
+		isp->histogram = true;
+	}
 
 	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,
 				  active.crop_offset.y,
@@ -2033,6 +2042,13 @@ int apple_isp_start_capture(struct apple_isp *isp)
 
 		if (ret)
 			dev_warn(isp->dev, "face detection not started: %d\n", ret);
+	}
+
+	if (isp->histogram) {
+		int ret = isp_cmd_ch_histogram_enable(isp, isp->current_ch, 1);
+
+		if (ret)
+			dev_warn(isp->dev, "histogram not enabled: %d\n", ret);
 	}
 
 	return 0;
