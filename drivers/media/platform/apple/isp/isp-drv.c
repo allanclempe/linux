@@ -1593,6 +1593,8 @@ static const struct apple_isp_hw apple_isp_hw_t6041 = {
 	.fw_restart = true,
 	.fw_idle_ms = 5000,
 	.meta_exposure = true,
+	.desk_view = true,
+	.fps60 = true,
 };
 
 /*
