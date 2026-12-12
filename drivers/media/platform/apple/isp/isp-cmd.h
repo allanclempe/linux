@@ -67,7 +67,9 @@
 #define CISP_CMD_CH_CROP_SCL1_GET			     0x080b
 #define CISP_CMD_CH_CROP_SCL1_SET			     0x080c
 #define CISP_CMD_CH_SCALER_CROP_SCL1_SET		     0x080d
+#define CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE	     0x0903
 #define CISP_CMD_CH_SHARPNESS_SET			     0x0a09
+#define CISP_CMD_CH_HISTOGRAM_ENABLE			     0x0a0f
 #define CISP_CMD_CH_ALS_ENABLE				     0x0a1c
 #define CISP_CMD_CH_ALS_DISABLE				     0x0a1d
 #define CISP_CMD_CH_CNR_START				     0x0a2f
@@ -81,6 +83,12 @@
 #define CISP_CMD_CH_PREVIEW_STREAM_SET			     0x0b0d
 #define CISP_CMD_CH_SEMANTIC_VIDEO_ENABLE		     0x0b17
 #define CISP_CMD_CH_SEMANTIC_AWB_ENABLE			     0x0b18
+#define CISP_CMD_CH_HR_ENABLE				     0x1005
+#define CISP_CMD_CH_VHDR_ENABLE				     0x1006
+#define CISP_CMD_CH_VHDR_DOVI_METADATA_ENABLE		     0x1007
+#define CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET		     0x1008
+#define CISP_CMD_CH_LTM_MODE_SET			     0x2004
+#define CISP_CMD_CH_LTM_GAMMA_SET			     0x200a
 #define CISP_CMD_CH_FACE_DETECTION_START		     0x0d00
 #define CISP_CMD_CH_FACE_DETECTION_STOP			     0x0d01
 #define CISP_CMD_CH_FACE_DETECTION_CONFIG_GET		     0x0d02
@@ -555,6 +563,29 @@ struct cmd_ch_sif_pixel_format_set {
 	u32 unk_10;
 } __packed;
 static_assert(sizeof(struct cmd_ch_sif_pixel_format_set) == 0x14);
+
+struct cmd_ch_u32 {
+	u64 opcode;
+	u32 chan;
+	u32 val;
+} __packed;
+static_assert(sizeof(struct cmd_ch_u32) == 0x10);
+
+struct cmd_ch_u32x2 {
+	u64 opcode;
+	u32 chan;
+	u32 val0;
+	u32 val1;
+} __packed;
+static_assert(sizeof(struct cmd_ch_u32x2) == 0x14);
+
+int isp_cmd_ch_u32(struct apple_isp *isp, u32 opcode, u32 chan, u32 val);
+int isp_cmd_ch_u32x2(struct apple_isp *isp, u32 opcode, u32 chan, u32 val0,
+		     u32 val1);
+int isp_cmd_ch_sif_pixel_format_set_fmt(struct apple_isp *isp, u32 chan,
+					u8 format, u8 type);
+int isp_cmd_apple_ch_tnr_start_h17_mode(struct apple_isp *isp, u32 chan,
+					u32 fusion);
 
 struct cmd_ch_lpdp_hs_receiver_tuning_set {
 	u64 opcode;

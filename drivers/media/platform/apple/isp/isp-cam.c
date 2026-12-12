@@ -1330,6 +1330,10 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	return true;
 }
 
+static unsigned int band_mask;
+module_param(band_mask, uint, 0644);
+MODULE_PARM_DESC(band_mask, "Temporary OMS-100 banding root-cause bitmask");
+
 static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
@@ -1392,13 +1396,14 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	if (isp->hw->gen == ISP_GEN_T6040 || isp->hw->setfile_stride_fixup)
 		isp_setfile_fixup_h17(isp->data_surf->virt, len);
 
-	if (isp->lsc.valid)
+	if (isp->lsc.valid && !(READ_ONCE(band_mask) & BIT(2)))
 		isp_setfile_unit_shading(isp, isp->data_surf->virt, len,
 					 &isp->lsc, setfile->snf_centre_dy);
 	else
 		isp_shading_skip(isp, "no valid cached grid");
-	isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
-			       setfile->snf_centre_dy);
+	if (!(READ_ONCE(band_mask) & BIT(1)))
+		isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
+				       setfile->snf_centre_dy);
 
 	err = isp_cmd_ch_set_file_load(isp, ch, isp->data_surf->iova,
 				       setfile->size);
@@ -1527,7 +1532,8 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 	int err;
 
 	isp->face_detection = false;
-	if (isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp) ||
+	if ((READ_ONCE(band_mask) & BIT(11)) ||
+	    isp->hw->fw_abi != ISP_FW_ABI_H17 || !isp_ane_mlvnr_usable(isp) ||
 	    isp_stream_is_desk(isp) ||
 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
 		return 0;
@@ -1541,7 +1547,12 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 
 static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
+	unsigned int bm = READ_ONCE(band_mask);
+	u32 sharp = (bm & BIT(16)) ? ISP_DEFAULT_SHARPNESS : ISP_MLVNR_SHARPNESS;
 	int err;
+
+	if (bm & BIT(3))
+		enable = false;
 
 	/* Firmware that kept running after the endpoint failed still has 0xc0. */
 	if (!isp_ane_mlvnr_usable(isp))
@@ -1554,20 +1565,29 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 			return err;
 		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 	}
-	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
-						     isp_get_stream_frame_rate(isp),
-						     0);
+	if (bm & BIT(4)) {
+		err = isp_cmd_apple_ch_mlvnr_mode_config_set(
+			isp, ch, 2, 3584, 2816,
+			isp_get_stream_frame_rate(isp), 30);
+	} else {
+		err = isp_cmd_apple_ch_mlvnr_mode_config_set(
+			isp, ch, 2, 0, 0,
+			isp_get_stream_frame_rate(isp), 0);
+	}
 	if (err)
 		return err;
-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
+	return isp_cmd_ch_sharpness_set(isp, ch, sharp);
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
+	unsigned int bm = READ_ONCE(band_mask);
+	enum isp_temporal_filter mode = (bm & BIT(5)) ?
+		ISP_TEMPORAL_FILTER_OFF : isp_setfiles[fmt->id].temporal_filter;
 	int err;
 
-	switch (isp_setfiles[fmt->id].temporal_filter) {
+	switch (mode) {
 	case ISP_TEMPORAL_FILTER_OFF:
 		/* The firmware keeps its state between streams; stop it. */
 		err = isp_cmd_apple_ch_temporal_filter_disable(isp, ch);
@@ -1581,7 +1601,10 @@ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 		return isp_cmd_apple_ch_temporal_filter_stop(isp, ch);
 
 	case ISP_TEMPORAL_FILTER_BAND0:
-		err = isp_cmd_apple_ch_tnr_start_h17(isp, ch);
+		if (bm & BIT(17))
+			err = isp_cmd_apple_ch_tnr_start_h17_mode(isp, ch, 1);
+		else
+			err = isp_cmd_apple_ch_tnr_start_h17(isp, ch);
 		if (err)
 			return err;
 
@@ -1648,6 +1671,7 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_stream_format(isp);
 	struct isp_preset active;
+	unsigned int bm = READ_ONCE(band_mask);
 	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
 	bool mlvnr_ok;
 	int err;
@@ -1657,7 +1681,7 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 		return err;
 
 	/* The proxy-qualified P010 route uses the firmware defaults. */
-	if (isp_is_p010(isp))
+	if (isp_is_p010(isp) || (bm & (BIT(0) | BIT(18))))
 		goto select_config;
 
 	/*
@@ -1684,7 +1708,7 @@ select_config:
 		mlvnr_ok = false;
 		active = *fmt->preset;
 	} else if (!isp_stream_is_desk(isp) &&
-		   isp->frame_rate > ISP_FRAME_RATE_DEFAULT &&
+		   ((bm & BIT(12)) || isp->frame_rate > ISP_FRAME_RATE_DEFAULT) &&
 		   isp_cut_fast(isp, fmt->preset->output_dim, &active)) {
 		mlvnr_ok = false;
 	} else {
@@ -1711,6 +1735,38 @@ select_config:
 	if (err)
 		return err;
 
+	isp->histogram = false;
+	if (h17 && !isp_is_p010(isp) && (bm & BIT(13))) {
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE,
+				     ch, 1);
+		if (err)
+			return err;
+		isp->histogram = true;
+	}
+	if (h17 && !isp_is_p010(isp) && (bm & BIT(14))) {
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LTM_GAMMA_SET, ch, 0);
+		if (err)
+			return err;
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LTM_MODE_SET, ch, 1);
+		if (err)
+			return err;
+	}
+	if (h17 && !isp_is_p010(isp) && (bm & BIT(15)) &&
+	    active.input_dim.y == 5760) {
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET, ch, 1);
+		if (err)
+			return err;
+		err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_HR_ENABLE, ch, 0, 1);
+		if (err)
+			return err;
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_VHDR_DOVI_METADATA_ENABLE, ch, 0);
+		if (err)
+			return err;
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_VHDR_ENABLE, ch, 0);
+		if (err)
+			return err;
+	}
+
 	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,
 				  active.crop_offset.y,
 				  active.crop_size.x,
@@ -1720,7 +1776,8 @@ select_config:
 
 	err = isp_cmd_ch_output_config_set(isp, ch, active.output_dim.x,
 					   active.output_dim.y,
-					   fmt->strides, CISP_COLORSPACE_REC709,
+					   fmt->strides,
+					   (bm & BIT(19)) ? 0 : CISP_COLORSPACE_REC709,
 					   isp_is_p010(isp) ? CISP_OUTPUT_FORMAT_P010 :
 							      CISP_OUTPUT_FORMAT_YUV_2PLANE);
 	if (err)
@@ -1750,16 +1807,25 @@ select_config:
 	if (err)
 		return err;
 
-	if (isp_is_p010(isp))
+	if (isp_is_p010(isp) || (bm & BIT(18)))
 		return isp_cmd_ch_master_slave_sync_mode_set(isp, ch, 0);
 
-	err = isp_cmd_ch_cnr_start(isp, ch);
-	if (err)
-		return err;
+	if (!(bm & BIT(8))) {
+		err = isp_cmd_ch_cnr_start(isp, ch);
+		if (err)
+			return err;
+	}
 
-	err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 1);
-	if (err)
-		return err;
+	if (!(bm & BIT(6))) {
+		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE,
+					     (bm & BIT(7)) ? 0 : 1);
+		if (err)
+			return err;
+	} else {
+		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_DISABLE, 0);
+		if (err)
+			return err;
+	}
 
 	/*
 	 * These face metering values come from older firmware. The H17
@@ -1784,9 +1850,14 @@ select_config:
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_sif_pixel_format_set(isp, ch);
-	if (err)
-		return err;
+	if (!(bm & BIT(9))) {
+		if (bm & BIT(10))
+			err = isp_cmd_ch_sif_pixel_format_set_fmt(isp, ch, 1, 0);
+		else
+			err = isp_cmd_ch_sif_pixel_format_set(isp, ch);
+		if (err)
+			return err;
+	}
 
 	if (!h17) {
 		err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
@@ -1838,8 +1909,11 @@ int apple_isp_start_camera(struct apple_isp *isp)
 		}
 	}
 	/* An idling firmware that ran Desk View is restarted for a main stream. */
-	if (isp->fw_idle && isp->fw_desk_dirty && !isp_stream_is_desk(isp))
+	if (isp->fw_idle &&
+	    ((isp->fw_desk_dirty && !isp_stream_is_desk(isp)) ||
+	     isp->last_band_mask != READ_ONCE(band_mask)))
 		apple_isp_firmware_halt(isp);
+	isp->last_band_mask = READ_ONCE(band_mask);
 	reused = isp->fw_idle;
 	err = apple_isp_firmware_boot(isp);
 	if (err < 0) {
@@ -2033,6 +2107,13 @@ int apple_isp_start_capture(struct apple_isp *isp)
 
 		if (ret)
 			dev_warn(isp->dev, "face detection not started: %d\n", ret);
+	}
+	if (isp->histogram) {
+		int ret = isp_cmd_ch_u32(isp, CISP_CMD_CH_HISTOGRAM_ENABLE,
+					 isp->current_ch, 1);
+
+		if (ret)
+			dev_warn(isp->dev, "histogram not started: %d\n", ret);
 	}
 
 	return 0;
