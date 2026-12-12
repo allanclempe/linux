@@ -1599,7 +1599,8 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
 #define ISP_H17_BIT_CHROMA_OFF		BIT(10)
 #define ISP_H17_BIT_PREVIEW3		BIT(11)
 #define ISP_H17_BIT_AWB_TSTAB		BIT(12)
-#define ISP_H17_BIT_FES_HIST		BIT(13)
+#define ISP_H17_BIT_FES_AUTO		BIT(13)
+#define ISP_H17_BIT_HISTOGRAM		BIT(14)
 
 static unsigned int h17_mask;
 module_param(h17_mask, uint, 0644);
@@ -1834,7 +1835,7 @@ select_config:
 		unsigned int mask = READ_ONCE(h17_mask);
 		int awb_cs = READ_ONCE(h17_awb_cs);
 
-		if (mask & ISP_H17_BIT_FES_HIST) {
+		if (mask & ISP_H17_BIT_FES_AUTO) {
 			err = isp_cmd_ch_u32(
 				isp,
 				CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE,
@@ -2268,7 +2269,7 @@ int apple_isp_start_capture(struct apple_isp *isp)
 	}
 
 	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && !isp_is_p010(isp) &&
-	    (READ_ONCE(h17_mask) & ISP_H17_BIT_FES_HIST)) {
+	    (READ_ONCE(h17_mask) & ISP_H17_BIT_HISTOGRAM)) {
 		int ret = isp_cmd_ch_u32(isp, CISP_CMD_CH_HISTOGRAM_ENABLE,
 					 isp->current_ch, 1);
 
