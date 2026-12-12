@@ -735,6 +735,27 @@ int isp_cmd_apple_ch_temporal_filter_enable(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_fes_output_size_auto_adjust_enable(struct apple_isp *isp,
+						  u32 chan, u32 enable)
+{
+	struct cmd_ch_fes_output_size_auto_adjust_enable args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FES_OUTPUT_SIZE_AUTO_ADJUST_ENABLE),
+		.chan = chan,
+		.enable = enable,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_histogram_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	struct cmd_ch_histogram_enable args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_HISTOGRAM_ENABLE),
+		.chan = chan,
+		.enable = enable,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
 int isp_cmd_ch_sharpness_set(struct apple_isp *isp, u32 chan, u32 strength)
 {
 	struct cmd_ch_sharpness_set args = {
