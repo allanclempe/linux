@@ -1540,6 +1540,15 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 	return 0;
 }
 
+static unsigned int mlvnr_enter_gain = 3584;
+module_param(mlvnr_enter_gain, uint, 0644);
+static unsigned int mlvnr_exit_gain = 2816;
+module_param(mlvnr_exit_gain, uint, 0644);
+static unsigned int mlvnr_ramp = 30;
+module_param(mlvnr_ramp, uint, 0644);
+static bool fes_auto = true;
+module_param(fes_auto, bool, 0644);
+
 static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
 	int err;
@@ -1555,9 +1564,11 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 			return err;
 		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 	}
-	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
+	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2,
+						     READ_ONCE(mlvnr_enter_gain),
+						     READ_ONCE(mlvnr_exit_gain),
 						     isp_get_stream_frame_rate(isp),
-						     0);
+						     READ_ONCE(mlvnr_ramp));
 	if (err)
 		return err;
 	return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
@@ -1713,7 +1724,7 @@ select_config:
 		return err;
 
 	isp->histogram = false;
-	if (h17 && !isp_is_p010(isp)) {
+	if (h17 && !isp_is_p010(isp) && READ_ONCE(fes_auto)) {
 		err = isp_cmd_ch_fes_output_size_auto_adjust_enable(isp, ch, 1);
 		if (err)
 			return err;
