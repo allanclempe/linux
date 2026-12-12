@@ -459,6 +459,8 @@ struct apple_isp {
 	bool has_desk_view;
 	bool desk_registered;
 	bool fw_desk_dirty;
+	u64 last_hr_sig;
+	bool meta_dumped;
 	struct mutex video_lock;
 	unsigned int sequence;
 	/* capture rate in frames per second, changes under video_lock */

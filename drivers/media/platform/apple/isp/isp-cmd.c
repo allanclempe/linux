@@ -554,22 +554,119 @@ int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan)
 	return CISP_SEND_IN(isp, args);
 }
 
-int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
+int isp_cmd_ch_face_detection_enable_mask(struct apple_isp *isp, u32 chan,
+					  u32 arg)
 {
 	struct cmd_ch_face_detection args = {
 		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_ENABLE),
+		.chan = chan,
+		.arg = arg,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan)
+{
+	return isp_cmd_ch_face_detection_enable_mask(isp, chan, 0);
+}
+
+int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection_ctl args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_START),
 		.chan = chan,
 	};
 	return CISP_SEND_IN(isp, args);
 }
 
-int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan)
+int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, u32 chan)
 {
-	struct cmd_ch_face_detection args = {
-		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_START),
+	struct cmd_ch_face_detection_ctl args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_STOP),
 		.chan = chan,
 	};
 	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, u32 chan)
+{
+	struct cmd_ch_face_detection_ctl args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_FACE_DETECTION_DISABLE),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_u32(struct apple_isp *isp, u32 opcode, u32 chan, u32 val)
+{
+	struct cmd_ch_u32 args = {
+		.opcode = CISP_OPCODE(opcode),
+		.chan = chan,
+		.val = val,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_u32x2(struct apple_isp *isp, u32 opcode, u32 chan, u32 val0,
+		     u32 val1)
+{
+	struct cmd_ch_u32x2 args = {
+		.opcode = CISP_OPCODE(opcode),
+		.chan = chan,
+		.val0 = val0,
+		.val1 = val1,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_u32x3(struct apple_isp *isp, u32 opcode, u32 chan, u32 val0,
+		     u32 val1, u32 val2)
+{
+	struct cmd_ch_u32x3 args = {
+		.opcode = CISP_OPCODE(opcode),
+		.chan = chan,
+		.val0 = val0,
+		.val1 = val1,
+		.val2 = val2,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_ctl(struct apple_isp *isp, u32 opcode, u32 chan)
+{
+	struct cmd_ch_face_detection_ctl args = {
+		.opcode = CISP_OPCODE(opcode),
+		.chan = chan,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_preview_frame_rate_set(struct apple_isp *isp, u32 rate, u32 pool_id)
+{
+	struct cmd_preview_frame_rate_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_PREVIEW_FRAME_RATE_SET),
+		.rate = rate,
+		.pool_id = pool_id,
+	};
+	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_probe_get(struct apple_isp *isp, u32 opcode, u32 chan, u32 len)
+{
+	u8 buf[256] = {};
+	u64 op = CISP_OPCODE(opcode);
+	int err;
+
+	if (len < 12 || len > sizeof(buf))
+		return -EINVAL;
+	memcpy(buf, &op, 8);
+	memcpy(buf + 8, &chan, 4);
+	err = cisp_send_read(isp, buf, len, len);
+	dev_info(isp->dev, "probe_get op=0x%04x len=%u err=%d\n", opcode, len, err);
+	if (!err)
+		print_hex_dump(KERN_INFO, "isp-probe: ", DUMP_PREFIX_OFFSET,
+			       16, 4, buf, len, false);
+	return err;
 }
 
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
@@ -585,17 +682,23 @@ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 	return CISP_SEND_IN(isp, args);
 }
 
-int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan)
+int isp_cmd_ch_sif_pixel_format_set_fmt(struct apple_isp *isp, u32 chan,
+					u8 format, u8 type)
 {
 	struct cmd_ch_sif_pixel_format_set args = {
 		.opcode = CISP_OPCODE(CISP_CMD_CH_SIF_PIXEL_FORMAT_SET),
 		.chan = chan,
-		.format = 3,
-		.type = 1,
+		.format = format,
+		.type = type,
 		.compress = 0,
 		.unk_10 = 0,
 	};
 	return CISP_SEND_IN(isp, args);
+}
+
+int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan)
+{
+	return isp_cmd_ch_sif_pixel_format_set_fmt(isp, chan, 3, 1);
 }
 
 int isp_cmd_ch_buffer_recycle_mode_set(struct apple_isp *isp, u32 chan,

@@ -125,8 +125,26 @@ static void isp_meta_read_exposure(struct apple_isp *isp,
 	if (!time || !gain)
 		return;
 
+	if (apple_isp_hr_total_gain()) {
+		u16 again = get_unaligned_le16(virt + offset + 4);
+
+		if (again)
+			gain = min_t(u64, ((u64)again * gain) >> 8, U16_MAX);
+	}
+
 	WRITE_ONCE(isp->frame_exposure_us, time);
 	WRITE_ONCE(isp->frame_gain, gain);
+
+	if (apple_isp_hr_dump_meta() && !isp->meta_dumped && isp->sequence >= 20) {
+		size_t n = min_t(size_t, meta->size - offset, 64);
+
+		isp->meta_dumped = true;
+		dev_info(isp->dev,
+			 "meta sec3 off=0x%x time=%u gain=%u (0x%04x) seq=%u\n",
+			 offset, time, gain, gain, isp->sequence);
+		print_hex_dump(KERN_INFO, "isp-meta3: ", DUMP_PREFIX_OFFSET,
+			       16, 4, virt + offset, n, false);
+	}
 }
 
 void ipc_bt_complete(struct apple_isp *isp)

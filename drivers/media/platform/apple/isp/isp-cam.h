@@ -28,5 +28,7 @@ void apple_isp_stop_capture(struct apple_isp *isp);
 
 void apple_isp_wdt_init(struct apple_isp *isp);
 void apple_isp_wdt_stop(struct apple_isp *isp);
+bool apple_isp_hr_dump_meta(void);
+bool apple_isp_hr_total_gain(void);
 
 #endif /* __ISP_CAM_H__ */

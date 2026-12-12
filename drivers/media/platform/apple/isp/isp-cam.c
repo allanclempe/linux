@@ -1330,6 +1330,9 @@ static bool isp_setfile_unit_shading(struct apple_isp *isp, void *data,
 	return true;
 }
 
+static unsigned int hr_setfile_flags;
+module_param(hr_setfile_flags, uint, 0644);
+
 static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
@@ -1392,13 +1395,14 @@ static int isp_ch_load_setfile(struct apple_isp *isp, u32 ch)
 	if (isp->hw->gen == ISP_GEN_T6040 || isp->hw->setfile_stride_fixup)
 		isp_setfile_fixup_h17(isp->data_surf->virt, len);
 
-	if (isp->lsc.valid)
+	if (isp->lsc.valid && !(READ_ONCE(hr_setfile_flags) & BIT(0)))
 		isp_setfile_unit_shading(isp, isp->data_surf->virt, len,
 					 &isp->lsc, setfile->snf_centre_dy);
 	else
-		isp_shading_skip(isp, "no valid cached grid");
-	isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
-			       setfile->snf_centre_dy);
+		isp_shading_skip(isp, "no valid cached grid or skipped");
+	if (!(READ_ONCE(hr_setfile_flags) & BIT(1)))
+		isp_setfile_snf_radial(isp, isp->data_surf->virt, len,
+				       setfile->snf_centre_dy);
 
 	err = isp_cmd_ch_set_file_load(isp, ch, isp->data_surf->iova,
 				       setfile->size);
@@ -1516,6 +1520,108 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
 #define ISP_MLVNR_SHARPNESS 0xc0
 #define ISP_DEFAULT_SHARPNESS 0x80
 
+/* Temporary OMS-100 Highlight Recovery + AE + Semantic/CPP test controls. */
+#define ISP_HR_EN_UC		BIT(0)
+#define ISP_HR_UC_EN		BIT(1)
+#define ISP_HR_AE_FD_SCENE	BIT(2)
+#define ISP_HR_AE_GAIN_CAP	BIT(3)
+#define ISP_HR_AE_STAB_SPEED	BIT(4)
+#define ISP_HR_BODY_FD		BIT(5)
+#define ISP_HR_SEMANTIC		BIT(6)
+#define ISP_HR_CPP_CAR		BIT(7)
+#define ISP_HR_MBNR_NOCHROMA	BIT(8)
+#define ISP_HR_LTM_HDRC		BIT(9)
+#define ISP_HR_PREVIEW3_SIF10	BIT(10)
+#define ISP_HR_RANGE_FULL	BIT(11)
+#define ISP_HR_HISTOGRAM	BIT(12)
+#define ISP_HR_DUMP_META	BIT(13)
+
+static unsigned int hr_mask;
+module_param(hr_mask, uint, 0644);
+MODULE_PARM_DESC(hr_mask, "Temporary OMS-100 HR/AE/Semantic test bitmask (default: 0)");
+
+static int hr_sharp = -1;
+module_param(hr_sharp, int, 0644);
+MODULE_PARM_DESC(hr_sharp, "Temporary OMS-100 sharpness override (-1=default, 0..255)");
+
+static int hr_mlvnr;
+module_param(hr_mlvnr, int, 0644);
+MODULE_PARM_DESC(hr_mlvnr, "Temporary OMS-100 MLVNR mode (0=0:0, 1=3584:2816:30, 2=512:384:15, 3=off)");
+
+#define ISP_EX_YCCHIST		BIT(0)
+#define ISP_EX_LSC_STR		BIT(1)
+#define ISP_EX_CAM_CTL		BIT(2)
+#define ISP_EX_RATE_ORDER	BIT(3)
+#define ISP_EX_BE_LA_GET	BIT(4)
+#define ISP_EX_KNOB_DIS		BIT(5)
+#define ISP_EX_FD_EARLY		BIT(6)
+#define ISP_EX_AE_INT_TBL	BIT(7)
+#define ISP_EX_TNR_OFF		BIT(8)
+#define ISP_EX_TNR_HIGH		BIT(9)
+#define ISP_EX_NO_CNR		BIT(10)
+#define ISP_EX_SIFR_ZERO	BIT(11)
+#define ISP_EX_KNOB_EN_CTL	BIT(12)
+#define ISP_EX_KNOB_EN_U32	BIT(13)
+
+static unsigned int hr_extra;
+module_param(hr_extra, uint, 0644);
+
+static int hr_ltm_mode = -1;
+module_param(hr_ltm_mode, int, 0644);
+
+static int hr_ltm_gamma = -1;
+module_param(hr_ltm_gamma, int, 0644);
+
+static int hr_ae_bias = -9999;
+module_param(hr_ae_bias, int, 0644);
+
+static int hr_awb_cs = -1;
+module_param(hr_awb_cs, int, 0644);
+
+static int hr_lce = -1;
+module_param(hr_lce, int, 0644);
+
+static int hr_rnf = -1;
+module_param(hr_rnf, int, 0644);
+
+static int hr_mbnr = -1;
+module_param(hr_mbnr, int, 0644);
+
+static int hr_out_range = -1;
+module_param(hr_out_range, int, 0644);
+
+static bool hr_total_gain;
+module_param(hr_total_gain, bool, 0644);
+
+static u64 isp_hr_sig(void)
+{
+	u64 s = READ_ONCE(hr_mask);
+
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_sharp);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_mlvnr);
+	s = s * 1315423911ULL ^ READ_ONCE(hr_extra);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_ltm_mode);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_ltm_gamma);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_ae_bias);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_awb_cs);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_lce);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_rnf);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_mbnr);
+	s = s * 1315423911ULL ^ (u32)READ_ONCE(hr_out_range);
+	s = s * 1315423911ULL ^ READ_ONCE(hr_setfile_flags);
+	return s;
+}
+
+bool apple_isp_hr_dump_meta(void)
+{
+	return !!(READ_ONCE(hr_mask) & ISP_HR_DUMP_META);
+}
+
+bool apple_isp_hr_total_gain(void)
+{
+	return READ_ONCE(hr_total_gain);
+}
+
 /*
  * The H17 firmware finds faces with networks it runs on the ANE, from the
  * same ispane file as MLVNR, and its AE weighs them. It needs the ANE
@@ -1524,6 +1630,7 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
  */
 static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 {
+	unsigned int m = READ_ONCE(hr_mask);
 	int err;
 
 	isp->face_detection = false;
@@ -1532,7 +1639,19 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
 		return 0;
 
-	err = isp_cmd_ch_face_detection_enable(isp, ch);
+	if (m & ISP_HR_BODY_FD) {
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_BODY_DETECTION_CONTROL,
+				     ch, 1);
+		if (err)
+			dev_warn(isp->dev, "body detection ctrl failed: %d\n", err);
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_AE_CONTROL_BODY_DETECTION,
+				     ch, 1);
+		if (err)
+			dev_warn(isp->dev, "AE body detection failed: %d\n", err);
+		err = isp_cmd_ch_face_detection_enable_mask(isp, ch, 1);
+	} else {
+		err = isp_cmd_ch_face_detection_enable(isp, ch);
+	}
 	if (err)
 		return err;
 	isp->face_detection = true;
@@ -1541,7 +1660,14 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 
 static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
+	int mode = READ_ONCE(hr_mlvnr);
+	int sharp_ov = READ_ONCE(hr_sharp);
+	u32 sharp = (sharp_ov >= 0 && sharp_ov <= 0xff) ? (u32)sharp_ov :
+							  ISP_MLVNR_SHARPNESS;
 	int err;
+
+	if (mode == 3)
+		enable = false;
 
 	/* Firmware that kept running after the endpoint failed still has 0xc0. */
 	if (!isp_ane_mlvnr_usable(isp))
@@ -1552,22 +1678,39 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 							     0, 0, 0, 0);
 		if (err)
 			return err;
-		return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+		return isp_cmd_ch_sharpness_set(isp, ch,
+						(sharp_ov >= 0 && sharp_ov <= 0xff) ?
+							(u32)sharp_ov :
+							ISP_DEFAULT_SHARPNESS);
 	}
-	err = isp_cmd_apple_ch_mlvnr_mode_config_set(isp, ch, 2, 0, 0,
-						     isp_get_stream_frame_rate(isp),
-						     0);
+	if (mode == 1)
+		err = isp_cmd_apple_ch_mlvnr_mode_config_set(
+			isp, ch, 2, 3584, 2816,
+			isp_get_stream_frame_rate(isp), 30);
+	else if (mode == 2)
+		err = isp_cmd_apple_ch_mlvnr_mode_config_set(
+			isp, ch, 2, 512, 384,
+			isp_get_stream_frame_rate(isp), 15);
+	else
+		err = isp_cmd_apple_ch_mlvnr_mode_config_set(
+			isp, ch, 2, 0, 0,
+			isp_get_stream_frame_rate(isp), 0);
 	if (err)
 		return err;
-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
+	return isp_cmd_ch_sharpness_set(isp, ch, sharp);
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_format(isp, ch);
+	unsigned int ex = READ_ONCE(hr_extra);
+	enum isp_temporal_filter mode = isp_setfiles[fmt->id].temporal_filter;
 	int err;
 
-	switch (isp_setfiles[fmt->id].temporal_filter) {
+	if (ex & ISP_EX_TNR_OFF)
+		mode = ISP_TEMPORAL_FILTER_OFF;
+
+	switch (mode) {
 	case ISP_TEMPORAL_FILTER_OFF:
 		/* The firmware keeps its state between streams; stop it. */
 		err = isp_cmd_apple_ch_temporal_filter_disable(isp, ch);
@@ -1585,11 +1728,13 @@ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 		if (err)
 			return err;
 
-		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch, 0);
+		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch,
+							     (ex & ISP_EX_TNR_HIGH) ? 1 : 0);
 		if (err)
 			return err;
 
-		err = isp_cmd_apple_ch_tnr_band0_mod_set(isp, ch, 0);
+		err = isp_cmd_apple_ch_tnr_band0_mod_set(isp, ch,
+							 (ex & ISP_EX_TNR_HIGH) ? 1 : 0);
 		if (err)
 			return err;
 
@@ -1648,6 +1793,16 @@ static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
 {
 	struct isp_format *fmt = isp_get_stream_format(isp);
 	struct isp_preset active;
+	unsigned int m = READ_ONCE(hr_mask);
+	unsigned int ex = READ_ONCE(hr_extra);
+	int ltm_mode = READ_ONCE(hr_ltm_mode);
+	int ltm_gamma = READ_ONCE(hr_ltm_gamma);
+	int ae_bias = READ_ONCE(hr_ae_bias);
+	int awb_cs = READ_ONCE(hr_awb_cs);
+	int lce = READ_ONCE(hr_lce);
+	int rnf = READ_ONCE(hr_rnf);
+	int mbnr_ov = READ_ONCE(hr_mbnr);
+	int out_range = READ_ONCE(hr_out_range);
 	bool h17 = isp->hw->fw_abi == ISP_FW_ABI_H17;
 	bool mlvnr_ok;
 	int err;
@@ -1711,6 +1866,150 @@ select_config:
 	if (err)
 		return err;
 
+	if (h17 && !isp_is_p010(isp)) {
+		if (m & ISP_HR_AE_GAIN_CAP) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_AE_GAIN_CAP_SET,
+					     ch, 24576);
+			if (err)
+				dev_warn(isp->dev, "AE gain cap failed: %d\n", err);
+		}
+		if (m & ISP_HR_LTM_HDRC) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LTM_GAMMA_SET, ch, 0);
+			if (err)
+				dev_warn(isp->dev, "LTM gamma failed: %d\n", err);
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LTM_MODE_SET, ch, 1);
+			if (err)
+				dev_warn(isp->dev, "LTM mode failed: %d\n", err);
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_HDRC_ENABLE, ch, 0);
+			if (err)
+				dev_warn(isp->dev, "HDRC disable failed: %d\n", err);
+		}
+		if (ltm_gamma >= 0) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LTM_GAMMA_SET, ch, ltm_gamma);
+			if (err)
+				dev_warn(isp->dev, "LTM gamma %d failed: %d\n", ltm_gamma, err);
+		}
+		if (ltm_mode >= 0) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LTM_MODE_SET, ch, ltm_mode);
+			if (err)
+				dev_warn(isp->dev, "LTM mode %d failed: %d\n", ltm_mode, err);
+		}
+		if (awb_cs >= 0) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_APPLE_CH_AWB_RGB_COLORSPACE_SET,
+					     ch, awb_cs);
+			if (err)
+				dev_warn(isp->dev, "AWB RGB cs %d failed: %d\n", awb_cs, err);
+		}
+		if (ae_bias != -9999) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_AE_BIAS_EXPOSURE_SET,
+					     ch, (u32)ae_bias);
+			if (err)
+				dev_warn(isp->dev, "AE bias %d failed: %d\n", ae_bias, err);
+		}
+		if (ex & ISP_EX_AE_INT_TBL) {
+			err = isp_cmd_ch_u32x3(isp, CISP_CMD_CH_AE_INTEGRATION_TABLE_SET,
+					       ch, 4, 0, 0);
+			if (err)
+				dev_warn(isp->dev, "AE int table failed: %d\n", err);
+		}
+		if (ex & ISP_EX_YCCHIST) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_YCCHISTOGRAM_ENABLE, ch, 1);
+			if (err)
+				dev_warn(isp->dev, "YCC histogram failed: %d\n", err);
+		}
+		if (ex & ISP_EX_LSC_STR) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LSC_STRENGTH_SET,
+					     ch, 0xbf800000);
+			if (err)
+				dev_warn(isp->dev, "LSC strength failed: %d\n", err);
+		}
+		if (ex & ISP_EX_CAM_CTL) {
+			err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_CAMERA_CONTROL, ch, 3, 1);
+			if (err)
+				dev_warn(isp->dev, "cam ctrl 3 failed: %d\n", err);
+			err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_CAMERA_CONTROL, ch, 4, 0);
+			if (err)
+				dev_warn(isp->dev, "cam ctrl 4 failed: %d\n", err);
+		}
+		if (rnf >= 0) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_RNF_STRENGTH_SET, ch, rnf);
+			if (err)
+				dev_warn(isp->dev, "RNF strength %d failed: %d\n", rnf, err);
+		}
+		if (ex & ISP_EX_KNOB_EN_CTL) {
+			err = isp_cmd_ch_ctl(isp, CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, ch);
+			if (err)
+				dev_warn(isp->dev, "knob en ctl failed: %d\n", err);
+		}
+		if (ex & ISP_EX_KNOB_EN_U32) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE, ch, 1);
+			if (err)
+				dev_warn(isp->dev, "knob en u32 failed: %d\n", err);
+		}
+		if (lce >= 0) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_LCE_KNOB_SET, ch, lce);
+			if (err)
+				dev_warn(isp->dev, "LCE knob %d failed: %d\n", lce, err);
+		}
+		if (ex & ISP_EX_BE_LA_GET)
+			isp_cmd_ch_probe_get(isp, CISP_CMD_CH_BE_LASETTING_GET, ch, 64);
+		if (ex & ISP_EX_KNOB_DIS) {
+			err = isp_cmd_ch_ctl(isp, CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE, ch);
+			if (err)
+				dev_warn(isp->dev, "knob dis failed: %d\n", err);
+		}
+		if (ex & ISP_EX_SIFR_ZERO) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET, ch, 0);
+			if (err)
+				dev_warn(isp->dev, "SIFR skip 0 failed: %d\n", err);
+		}
+		if (m & ISP_HR_CPP_CAR) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_CAR_ENABLE, ch, 1);
+			if (err)
+				dev_warn(isp->dev, "CAR enable failed: %d\n", err);
+		}
+		if ((m & ISP_HR_SEMANTIC) && isp_ane_mlvnr_usable(isp) &&
+		    !isp_stream_is_desk(isp)) {
+			err = isp_cmd_ch_semantic_video_enable(isp, ch, 1);
+			if (err)
+				dev_warn(isp->dev, "semantic video failed: %d\n", err);
+			err = isp_cmd_ch_semantic_awb_enable(isp, ch, 1);
+			if (err)
+				dev_warn(isp->dev, "semantic AWB failed: %d\n", err);
+		}
+		if (m & ISP_HR_CPP_CAR) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_CPP_MODE, ch, 1);
+			if (err)
+				dev_warn(isp->dev, "CPP mode failed: %d\n", err);
+		}
+		if ((m & (ISP_HR_EN_UC | ISP_HR_UC_EN)) &&
+		    active.max_rate <= ISP_FRAME_RATE_DEFAULT) {
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_SIFR_SKIP_INTERVAL_SET,
+					     ch, 1);
+			if (err)
+				dev_warn(isp->dev, "SIFR skip failed: %d\n", err);
+			err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_HR_ENABLE, ch,
+					       (m & ISP_HR_EN_UC) ? 1 : 0,
+					       (m & ISP_HR_EN_UC) ? 0 : 1);
+			if (err)
+				dev_warn(isp->dev, "HR enable failed: %d\n", err);
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_VHDR_DOVI_METADATA_ENABLE,
+					     ch, 0);
+			if (err)
+				dev_warn(isp->dev, "VHDR dovi failed: %d\n", err);
+			err = isp_cmd_ch_u32(isp, CISP_CMD_CH_VHDR_ENABLE, ch, 0);
+			if (err)
+				dev_warn(isp->dev, "VHDR enable failed: %d\n", err);
+		}
+		if (m & ISP_HR_PREVIEW3_SIF10) {
+			err = isp_cmd_ch_u32(isp,
+					     CISP_CMD_APPLE_CH_AWB_TEMPORAL_STABILIZER_SET,
+					     ch, 1);
+			if (err)
+				dev_warn(isp->dev, "AWB tstab failed: %d\n", err);
+		}
+	}
+
 	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,
 				  active.crop_offset.y,
 				  active.crop_size.x,
@@ -1720,7 +2019,10 @@ select_config:
 
 	err = isp_cmd_ch_output_config_set(isp, ch, active.output_dim.x,
 					   active.output_dim.y,
-					   fmt->strides, CISP_COLORSPACE_REC709,
+					   fmt->strides,
+					   (h17 && out_range >= 0) ? (u32)out_range :
+					   (h17 && (m & ISP_HR_RANGE_FULL)) ?
+						0 : CISP_COLORSPACE_REC709,
 					   isp_is_p010(isp) ? CISP_OUTPUT_FORMAT_P010 :
 							      CISP_OUTPUT_FORMAT_YUV_2PLANE);
 	if (err)
@@ -1733,9 +2035,15 @@ select_config:
 	 * without them the firmware waits for a raw pool from the host.
 	 */
 	if (h17) {
-		err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
-		if (err)
-			return err;
+		if (!(ex & ISP_EX_RATE_ORDER)) {
+			err = isp_ch_configure_frame_rate(isp, ch, active.max_rate);
+			if (err)
+				return err;
+		} else {
+			err = isp_cmd_ch_max_frame_rate_allow_set(isp, ch, 7681);
+			if (err)
+				dev_warn(isp->dev, "max fps allow failed: %d\n", err);
+		}
 
 		err = isp_ch_configure_pools(isp, ch);
 		if (err)
@@ -1746,18 +2054,46 @@ select_config:
 			return err;
 	}
 
-	err = isp_cmd_ch_preview_stream_set(isp, ch, 1);
+	if (h17 && !isp_is_p010(isp) && (m & ISP_HR_PREVIEW3_SIF10)) {
+		err = isp_cmd_ch_preview_stream_set(isp, ch, 3);
+		if (err)
+			return err;
+		err = isp_cmd_ch_u32(isp, CISP_CMD_CH_SECONDARY_SCALER_SOURCE_SET,
+				     ch, 0);
+	} else {
+		err = isp_cmd_ch_preview_stream_set(isp, ch, 1);
+	}
 	if (err)
 		return err;
+
+	if (h17 && !isp_is_p010(isp) && (ex & ISP_EX_RATE_ORDER)) {
+		err = isp_cmd_preview_frame_rate_set(isp, 0x1e01, CISP_POOL_TYPE_RENDERED_SCL1);
+		if (err)
+			dev_warn(isp->dev, "preview fps set failed: %d\n", err);
+		err = isp_ch_configure_frame_rate(isp, ch, 0);
+		if (err)
+			return err;
+	}
 
 	if (isp_is_p010(isp))
 		return isp_cmd_ch_master_slave_sync_mode_set(isp, ch, 0);
 
-	err = isp_cmd_ch_cnr_start(isp, ch);
-	if (err)
-		return err;
+	if (!(ex & ISP_EX_NO_CNR)) {
+		err = isp_cmd_ch_cnr_start(isp, ch);
+		if (err)
+			return err;
+	}
 
-	err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 1);
+	if (mbnr_ov == 0) {
+		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_DISABLE, 0);
+	} else if (mbnr_ov == 1) {
+		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 0);
+	} else if (mbnr_ov == 2) {
+		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_BYPASS, 0);
+	} else {
+		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE,
+					     (h17 && (m & ISP_HR_MBNR_NOCHROMA)) ? 0 : 1);
+	}
 	if (err)
 		return err;
 
@@ -1765,7 +2101,7 @@ select_config:
 	 * These face metering values come from older firmware. The H17
 	 * firmware starts with its own, which its face-aware AE uses.
 	 */
-	if (!h17) {
+	if (!h17 || (m & ISP_HR_AE_FD_SCENE)) {
 		err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
 								       ch);
 		if (err)
@@ -1776,15 +2112,27 @@ select_config:
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_ae_stability_set(isp, ch, 32);
+	err = isp_cmd_ch_ae_stability_set(isp, ch,
+					  (h17 && (m & ISP_HR_AE_STAB_SPEED)) ? 16 : 32);
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch, 20);
+	err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch,
+						    (h17 && (m & ISP_HR_AE_STAB_SPEED)) ? 8 : 20);
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_sif_pixel_format_set(isp, ch);
+	if (h17 && (m & ISP_HR_AE_STAB_SPEED)) {
+		err = isp_cmd_ch_u32x2(isp, CISP_CMD_CH_AE_2WAYSPEED_SET,
+				       ch, 28, 28);
+		if (err)
+			dev_warn(isp->dev, "AE 2wayspeed failed: %d\n", err);
+	}
+
+	if (h17 && (m & ISP_HR_PREVIEW3_SIF10))
+		err = isp_cmd_ch_sif_pixel_format_set_fmt(isp, ch, 1, 0);
+	else
+		err = isp_cmd_ch_sif_pixel_format_set(isp, ch);
 	if (err)
 		return err;
 
@@ -1807,6 +2155,12 @@ select_config:
 	err = isp_ch_configure_face_detection(isp, ch);
 	if (err)
 		return err;
+
+	if (isp->face_detection && (ex & ISP_EX_FD_EARLY)) {
+		err = isp_cmd_ch_face_detection_start(isp, ch);
+		if (err)
+			dev_warn(isp->dev, "early FD start failed: %d\n", err);
+	}
 
 	if (h17)
 		return isp_cmd_ch_master_slave_sync_mode_set(isp, ch, 0);
@@ -1838,8 +2192,12 @@ int apple_isp_start_camera(struct apple_isp *isp)
 		}
 	}
 	/* An idling firmware that ran Desk View is restarted for a main stream. */
-	if (isp->fw_idle && isp->fw_desk_dirty && !isp_stream_is_desk(isp))
+	if (isp->fw_idle &&
+	    ((isp->fw_desk_dirty && !isp_stream_is_desk(isp)) ||
+	     isp->last_hr_sig != isp_hr_sig()))
 		apple_isp_firmware_halt(isp);
+	isp->last_hr_sig = isp_hr_sig();
+	isp->meta_dumped = false;
 	reused = isp->fw_idle;
 	err = apple_isp_firmware_boot(isp);
 	if (err < 0) {
@@ -2028,11 +2386,27 @@ int apple_isp_start_capture(struct apple_isp *isp)
 	}
 
 	/* The stream does not depend on it. */
-	if (isp->face_detection) {
+	if (isp->face_detection && !(READ_ONCE(hr_extra) & ISP_EX_FD_EARLY)) {
 		int ret = isp_cmd_ch_face_detection_start(isp, isp->current_ch);
 
 		if (ret)
 			dev_warn(isp->dev, "face detection not started: %d\n", ret);
+	}
+	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && !isp_is_p010(isp)) {
+		unsigned int m = READ_ONCE(hr_mask);
+
+		if (m & ISP_HR_HISTOGRAM) {
+			int ret = isp_cmd_ch_u32(isp, CISP_CMD_CH_HISTOGRAM_ENABLE,
+						 isp->current_ch, 1);
+			if (ret)
+				dev_warn(isp->dev, "histogram start failed: %d\n", ret);
+		}
+		if (m & ISP_HR_AE_FD_SCENE) {
+			int ret = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(
+				isp, isp->current_ch);
+			if (ret)
+				dev_warn(isp->dev, "post-start AE FD scene failed: %d\n", ret);
+		}
 	}
 
 	return 0;
@@ -2043,8 +2417,14 @@ void apple_isp_stop_capture(struct apple_isp *isp)
 	bool drained = false;
 
 	if (!isp->ipc_failed && isp->fw_state == ISP_FW_RUNNING &&
-	    !isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */
+	    !isp_cmd_ch_stop(isp, 0)) { /* TODO channel mask */
 		drained = !isp_cmd_ch_buffer_return(isp, isp->current_ch);
+		if (isp->face_detection && (READ_ONCE(hr_mask) & ISP_HR_BODY_FD)) {
+			isp_cmd_ch_face_detection_stop(isp, isp->current_ch);
+			isp_cmd_ch_face_detection_disable(isp, isp->current_ch);
+			isp->face_detection = false;
+		}
+	}
 
 	/* Without a drain receipt stop_camera() halts the firmware before clearing it. */
 	apple_isp_wdt_stop(isp);
