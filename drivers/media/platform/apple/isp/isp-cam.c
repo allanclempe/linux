@@ -1506,14 +1506,12 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
 /*
  * With a working ANE endpoint, MLVNR for the whole stream: automatic mode
  * (2) from a total gain of 0 and at the stream's frame rate or below, so it
- * never leaves and has nothing to fade out. On the J616s in room light this
- * is as clean as with higher gain thresholds, which only take MLVNR away.
+ * never leaves and has nothing to fade out. On the J616s/J616c in room light
+ * this is as clean as with higher gain thresholds, which only take MLVNR away.
  *
- * With the noise gone, sharpen more than the firmware's 0x80: on the J616s
- * 0xc0 gives clearly crisper edges for little noise, 0xff turns gritty.
- * Without MLVNR the sharpening is mostly grain, so it stays as it is.
+ * Keep neutral 0x80 sharpening even with MLVNR enabled: boosting to 0xc0
+ * amplifies residual luminance and chroma grain on H17 sensors.
  */
-#define ISP_MLVNR_SHARPNESS 0xc0
 #define ISP_DEFAULT_SHARPNESS 0x80
 
 /*
@@ -1543,7 +1541,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 {
 	int err;
 
-	/* Firmware that kept running after the endpoint failed still has 0xc0. */
+	/* Firmware that kept running after the endpoint failed stays at 0x80. */
 	if (!isp_ane_mlvnr_usable(isp))
 		return isp->ane_failed ?
 			isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS) : 0;
@@ -1559,7 +1557,7 @@ static int isp_ch_configure_mlvnr(struct apple_isp *isp, u32 ch, bool enable)
 						     0);
 	if (err)
 		return err;
-	return isp_cmd_ch_sharpness_set(isp, ch, ISP_MLVNR_SHARPNESS);
+	return isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
 }
 
 static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
@@ -1585,7 +1583,7 @@ static int isp_ch_configure_temporal_filter(struct apple_isp *isp, u32 ch)
 		if (err)
 			return err;
 
-		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch, 0);
+		err = isp_cmd_apple_ch_tnr_high_strength_set(isp, ch, 1);
 		if (err)
 			return err;
 
@@ -1642,6 +1640,55 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
 							  fmt->strides[0],
 							  fmt->plane_size[1],
 							  fmt->strides[1]);
+}
+
+static int isp_ch_configure_h17_denoise(struct apple_isp *isp, u32 ch)
+{
+	static const u32 mbnr_cfg[4] = {
+		0x80808080, 0x80808080, 0x01018080, 0x00010101,
+	};
+	static const u32 be_la[8] = {
+		0x00020000, 0x00960028, 0, 0, 0, 0x00008086, 0, 0,
+	};
+	int err;
+
+	err = isp_cmd_ch_rnf_strength_set(isp, ch, 0, ISP_DEFAULT_SHARPNESS);
+	if (err)
+		dev_warn(isp->dev, "H17 RNF strength failed: %d\n", err);
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, true);
+	if (err)
+		dev_warn(isp->dev, "H17 knob manual enable failed: %d\n", err);
+
+	err = isp_cmd_ch_sharpness_set(isp, ch, ISP_DEFAULT_SHARPNESS);
+	if (err)
+		dev_warn(isp->dev, "H17 sharpness failed: %d\n", err);
+
+	err = isp_cmd_ch_lce_knob_set(isp, ch, 0, ISP_DEFAULT_SHARPNESS);
+	if (err)
+		dev_warn(isp->dev, "H17 LCE knob failed: %d\n", err);
+
+	err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 0);
+	if (err)
+		return err;
+
+	err = isp_cmd_ch_mbnr_config(isp, ch, 0, mbnr_cfg);
+	if (err)
+		dev_warn(isp->dev, "H17 MBNR config failed: %d\n", err);
+
+	err = isp_cmd_ch_ycchistogram_enable(isp, ch, 0);
+	if (err)
+		dev_warn(isp->dev, "H17 YCC histogram disable failed: %d\n", err);
+
+	err = isp_cmd_ch_knob_manual_control(isp, ch, false);
+	if (err)
+		dev_warn(isp->dev, "H17 knob manual disable failed: %d\n", err);
+
+	err = isp_cmd_ch_be_lasetting_set(isp, ch, be_la);
+	if (err)
+		dev_warn(isp->dev, "H17 BE LA setting failed: %d\n", err);
+
+	return 0;
 }
 
 static int isp_ch_configure_capture(struct apple_isp *isp, u32 ch)
@@ -1711,6 +1758,12 @@ select_config:
 	if (err)
 		return err;
 
+	if (h17 && !isp_is_p010(isp)) {
+		err = isp_ch_configure_h17_denoise(isp, ch);
+		if (err)
+			return err;
+	}
+
 	err = isp_cmd_ch_crop_set(isp, ch, active.crop_offset.x,
 				  active.crop_offset.y,
 				  active.crop_size.x,
@@ -1757,9 +1810,11 @@ select_config:
 	if (err)
 		return err;
 
-	err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 1);
-	if (err)
-		return err;
+	if (!h17) {
+		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 1);
+		if (err)
+			return err;
+	}
 
 	/*
 	 * These face metering values come from older firmware. The H17

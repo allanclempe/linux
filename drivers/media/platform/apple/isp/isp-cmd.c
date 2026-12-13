@@ -585,6 +585,76 @@ int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 	return CISP_SEND_IN(isp, args);
 }
 
+int isp_cmd_ch_mbnr_config(struct apple_isp *isp, u32 chan, u32 use_case,
+			   const u32 cfg[4])
+{
+	struct cmd_ch_mbnr_config args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_MBNR_CONFIG),
+		.chan = chan,
+		.use_case = use_case,
+		.cfg = { cfg[0], cfg[1], cfg[2], cfg[3] },
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_knob_manual_control(struct apple_isp *isp, u32 chan,
+				   bool enable)
+{
+	struct cmd_ch_knob_manual_control args = {
+		.opcode = CISP_OPCODE(enable ?
+				      CISP_CMD_CH_KNOB_MANUAL_CONTROL_ENABLE :
+				      CISP_CMD_CH_KNOB_MANUAL_CONTROL_DISABLE),
+		.chan = chan,
+		.enable = enable ? 1 : 0,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_be_lasetting_set(struct apple_isp *isp, u32 chan,
+				const u32 words[8])
+{
+	struct cmd_ch_be_lasetting_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_BE_LASETTING_SET),
+		.chan = chan,
+	};
+	memcpy(args.words, words, sizeof(args.words));
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_ycchistogram_enable(struct apple_isp *isp, u32 chan, u32 enable)
+{
+	struct cmd_ch_ycchistogram_enable args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_YCCHISTOGRAM_ENABLE),
+		.chan = chan,
+		.enable = enable,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_rnf_strength_set(struct apple_isp *isp, u32 chan, u32 use_case,
+				u32 strength)
+{
+	struct cmd_ch_knob_strength_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_RNF_STRENGTH_SET),
+		.chan = chan,
+		.use_case = use_case,
+		.strength = strength,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
+int isp_cmd_ch_lce_knob_set(struct apple_isp *isp, u32 chan, u32 use_case,
+			    u32 strength)
+{
+	struct cmd_ch_knob_strength_set args = {
+		.opcode = CISP_OPCODE(CISP_CMD_CH_LCE_KNOB_SET),
+		.chan = chan,
+		.use_case = use_case,
+		.strength = strength,
+	};
+	return CISP_SEND_INOUT(isp, args);
+}
+
 int isp_cmd_ch_sif_pixel_format_set(struct apple_isp *isp, u32 chan)
 {
 	struct cmd_ch_sif_pixel_format_set args = {
@@ -761,6 +831,7 @@ int isp_cmd_apple_ch_tnr_start_h17(struct apple_isp *isp, u32 chan)
 		.opcode = CISP_OPCODE(CISP_CMD_APPLE_CH_TEMPORAL_FILTER_START),
 		.chan = chan,
 		.unk_c = 1,
+		.unk_10 = 1,
 	};
 	return CISP_SEND_IN(isp, args);
 }
