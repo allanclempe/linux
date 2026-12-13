@@ -51,12 +51,19 @@
 #define CISP_CMD_CH_MAX_FRAME_RATE_ALLOW		     0x0167
 #define CISP_CMD_CH_AE_START				     0x0200
 #define CISP_CMD_CH_AE_STOP				     0x0201
+#define CISP_CMD_CH_AE_BIAS_EXPOSURE_SET		     0x0204
 #define CISP_CMD_CH_AE_FRAME_RATE_MAX_GET		     0x0207
 #define CISP_CMD_CH_AE_FRAME_RATE_MAX_SET		     0x0208
 #define CISP_CMD_CH_AE_FRAME_RATE_MIN_GET		     0x0209
 #define CISP_CMD_CH_AE_FRAME_RATE_MIN_SET		     0x020a
+#define CISP_CMD_CH_AE_GAIN_CAP_SET			     0x020c
 #define CISP_CMD_CH_AE_STABILITY_SET			     0x021a
 #define CISP_CMD_CH_AE_STABILITY_TO_STABLE_SET		     0x0229
+#define CISP_CMD_CH_AE_INTEGRATION_TABLE_SET		     0x0240
+#define CISP_CMD_CH_AE_0242				     0x0242
+#define CISP_CMD_CH_AE_2WAYSPEED_SET			     0x0243
+#define CISP_CMD_CH_AE_CONTROL_BODY_DETECTION		     0x0249
+#define CISP_CMD_CH_AE_0255				     0x0255
 #define CISP_CMD_CH_AWB_040F				     0x040f
 #define CISP_CMD_CH_AWB_0411				     0x0411
 #define CISP_CMD_CH_SENSOR_NVM_GET			     0x0501
@@ -114,6 +121,7 @@
 #define CISP_CMD_SET_DSID_CLR_REG_BASE2			     0x3204
 #define CISP_CMD_SET_DSID_CLR_REG_BASE			     0x3205
 #define CISP_CMD_SET_DSID_CLR_MULTI_BC_REG_BASE		     0x3206
+#define CISP_CMD_CH_BODY_DETECTION_CONTROL		     0x5006
 #define CISP_CMD_APPLE_CH_AE_METERING_MODE_SET		     0x8206
 #define CISP_CMD_APPLE_CH_AE_FD_SCENE_METERING_CONFIG_SET    0x820e
 #define CISP_CMD_APPLE_CH_AE_FLICKER_FREQ_UPDATE_CURRENT_SET 0x8212
@@ -550,7 +558,7 @@ static_assert(sizeof(struct cmd_ch_cnr_start) == 0xc);
 
 /*
  * CISP_CMD_CH_FACE_DETECTION_ENABLE takes a mask in the low 4 bits of @arg;
- * 0 selects the firmware's default. START takes no argument.
+ * 0 selects the firmware's default. START, STOP, and DISABLE take no argument.
  */
 struct cmd_ch_face_detection {
 	u64 opcode;
@@ -558,6 +566,21 @@ struct cmd_ch_face_detection {
 	u32 arg;
 } __packed;
 static_assert(sizeof(struct cmd_ch_face_detection) == 0x10);
+
+struct cmd_ch_face_detection_ctl {
+	u64 opcode;
+	u32 chan;
+} __packed;
+static_assert(sizeof(struct cmd_ch_face_detection_ctl) == 0xc);
+
+struct cmd_ch_face_detection_config_set {
+	u64 opcode;
+	u32 chan;
+	u32 max_faces;
+	u32 unk_10;
+	u32 mode;
+} __packed;
+static_assert(sizeof(struct cmd_ch_face_detection_config_set) == 0x18);
 
 struct cmd_ch_mbnr_enable {
 	u64 opcode;
@@ -659,7 +682,17 @@ int isp_cmd_ch_preview_stream_set(struct apple_isp *isp, u32 chan, u32 stream);
 int isp_cmd_ch_als_disable(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_cnr_start(struct apple_isp *isp, u32 chan);
 int isp_cmd_ch_face_detection_enable(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_enable_mask(struct apple_isp *isp, u32 chan,
+					  u32 arg);
+int isp_cmd_ch_face_detection_config_set(struct apple_isp *isp, u32 chan,
+					 u32 max_faces, u32 unk_10, u32 mode);
 int isp_cmd_ch_face_detection_start(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, u32 chan);
+int isp_cmd_ch_body_detection_control(struct apple_isp *isp, u32 chan,
+				      u32 enable);
+int isp_cmd_ch_ae_control_body_detection(struct apple_isp *isp, u32 chan,
+					 u32 enable);
 int isp_cmd_ch_mbnr_enable(struct apple_isp *isp, u32 chan, u32 use_case,
 			   u32 mode, u32 enable_chroma);
 int isp_cmd_ch_mbnr_config(struct apple_isp *isp, u32 chan, u32 use_case,
@@ -936,6 +969,31 @@ struct cmd_apple_ch_ae_flicker_freq_update_current_set {
 static_assert(sizeof(struct cmd_apple_ch_ae_flicker_freq_update_current_set) ==
 	      0x10);
 
+struct cmd_ch_ae_integration_table_set {
+	u64 opcode;
+	u32 chan;
+	u32 mode;
+	u32 entries[49];
+} __packed;
+static_assert(sizeof(struct cmd_ch_ae_integration_table_set) == 0xd4);
+
+struct cmd_ch_ae_u32x2 {
+	u64 opcode;
+	u32 chan;
+	u32 val0;
+	u32 val1;
+} __packed;
+static_assert(sizeof(struct cmd_ch_ae_u32x2) == 0x14);
+
+int isp_cmd_ch_ae_gain_cap_set(struct apple_isp *isp, u32 chan, u32 cap);
+int isp_cmd_ch_ae_integration_table_set(struct apple_isp *isp, u32 chan,
+					u32 mode);
+int isp_cmd_ch_ae_bias_exposure_set(struct apple_isp *isp, u32 chan, u32 bias,
+				    u32 unk_10);
+int isp_cmd_ch_ae_2wayspeed_set(struct apple_isp *isp, u32 chan, u32 speed);
+int isp_cmd_ch_ae_0255_set(struct apple_isp *isp, u32 chan, u32 enable);
+int isp_cmd_ch_ae_0242_set(struct apple_isp *isp, u32 chan, u32 enable,
+			   u32 value);
 int isp_cmd_ch_ae_stability_set(struct apple_isp *isp, u32 chan, u32 stability);
 int isp_cmd_ch_ae_stability_to_stable_set(struct apple_isp *isp, u32 chan,
 					  u32 stability);

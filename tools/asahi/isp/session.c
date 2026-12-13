@@ -80,6 +80,7 @@ struct apple_isp {
 	struct { bool started; } fw;
 	void *dev, *wq, *cmd_virt, *dcp;
 	bool capture_indicator_asserted;
+	bool face_detection;
 	u64 cmd_iova;
 	unsigned int current_ch;
 };
@@ -163,6 +164,16 @@ static int isp_cmd_ch_stop(struct apple_isp *isp, int ch)
 static int isp_cmd_ch_buffer_return(struct apple_isp *isp, int ch)
 {
 	returns++;
+	return 0;
+}
+
+static int isp_cmd_ch_face_detection_stop(struct apple_isp *isp, int ch)
+{
+	return 0;
+}
+
+static int isp_cmd_ch_face_detection_disable(struct apple_isp *isp, int ch)
+{
 	return 0;
 }
 

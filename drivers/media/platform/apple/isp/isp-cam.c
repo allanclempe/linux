@@ -1515,10 +1515,10 @@ static bool isp_resolve_mlvnr_preset(struct apple_isp *isp,
 #define ISP_DEFAULT_SHARPNESS 0x80
 
 /*
- * The H17 firmware finds faces with networks it runs on the ANE, from the
- * same ispane file as MLVNR, and its AE weighs them. It needs the ANE
- * endpoint and the face detection control (on by default); it is enabled
- * with the channel's setup and started once the channel runs.
+ * The H17 firmware detects faces and human bodies on the ANE, from the same
+ * ispane file as MLVNR, and its AE and semantic AWB weigh them. It needs the
+ * ANE endpoint and the face detection control (on by default); it is enabled
+ * and started during channel setup and stopped when the channel stops.
  */
 static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 {
@@ -1530,10 +1530,25 @@ static int isp_ch_configure_face_detection(struct apple_isp *isp, u32 ch)
 	    !isp->face_detect || !v4l2_ctrl_g_ctrl(isp->face_detect))
 		return 0;
 
-	err = isp_cmd_ch_face_detection_enable(isp, ch);
+	err = isp_cmd_ch_body_detection_control(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 body detection control failed: %d\n",
+			 err);
+	err = isp_cmd_ch_ae_control_body_detection(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 AE body detection failed: %d\n", err);
+	err = isp_cmd_ch_face_detection_config_set(isp, ch, 10, 0, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 face detection config failed: %d\n",
+			 err);
+	err = isp_cmd_ch_face_detection_enable_mask(isp, ch, 1);
 	if (err)
 		return err;
 	isp->face_detection = true;
+
+	err = isp_cmd_ch_face_detection_start(isp, ch);
+	if (err)
+		dev_warn(isp->dev, "face detection not started: %d\n", err);
 	return 0;
 }
 
@@ -1655,6 +1670,10 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 	};
 	int err;
 
+	err = isp_cmd_ch_ae_gain_cap_set(isp, ch, 0x6000);
+	if (err)
+		dev_warn(isp->dev, "H17 AE gain cap failed: %d\n", err);
+
 	err = isp_cmd_ch_ltm_gamma_set(isp, ch, 0);
 	if (err)
 		dev_warn(isp->dev, "H17 LTM gamma failed: %d\n", err);
@@ -1732,6 +1751,10 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 			dev_warn(isp->dev, "H17 VHDR disable failed: %d\n", err);
 	}
 
+	err = isp_cmd_ch_ae_integration_table_set(isp, ch, 4);
+	if (err)
+		dev_warn(isp->dev, "H17 AE integration table failed: %d\n", err);
+
 	err = isp_cmd_ch_knob_manual_control(isp, ch, false);
 	if (err)
 		dev_warn(isp->dev, "H17 knob manual disable failed: %d\n", err);
@@ -1739,6 +1762,25 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 	err = isp_cmd_ch_be_lasetting_set(isp, ch, be_la);
 	if (err)
 		dev_warn(isp->dev, "H17 BE LA setting failed: %d\n", err);
+
+	err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp, ch);
+	if (err)
+		dev_warn(isp->dev, "H17 AE FD scene metering failed: %d\n", err);
+	err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
+	if (err)
+		return err;
+	err = isp_cmd_ch_ae_bias_exposure_set(isp, ch, 0x100, 0);
+	if (err)
+		dev_warn(isp->dev, "H17 AE bias failed: %d\n", err);
+	err = isp_cmd_ch_ae_stability_set(isp, ch, 16);
+	if (err)
+		return err;
+	err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch, 8);
+	if (err)
+		return err;
+	err = isp_cmd_ch_ae_2wayspeed_set(isp, ch, 0x1c1c);
+	if (err)
+		dev_warn(isp->dev, "H17 AE 2-way speed failed: %d\n", err);
 
 	err = isp_cmd_apple_ch_awb_temporal_stabilizer_set(isp, ch, 1);
 	if (err)
@@ -1750,6 +1792,13 @@ static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
 	err = isp_cmd_ch_awb_040f_set(isp, ch, 1);
 	if (err)
 		dev_warn(isp->dev, "H17 AWB 0x040f failed: %d\n", err);
+
+	err = isp_cmd_ch_ae_0255_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 AE 0x0255 failed: %d\n", err);
+	err = isp_cmd_ch_ae_0242_set(isp, ch, 1, 0x7a120);
+	if (err)
+		dev_warn(isp->dev, "H17 AE 0x0242 failed: %d\n", err);
 
 	return 0;
 }
@@ -1877,30 +1926,24 @@ select_config:
 		err = isp_cmd_ch_mbnr_enable(isp, ch, 0, ISP_MBNR_MODE_ENABLE, 1);
 		if (err)
 			return err;
-	}
 
-	/*
-	 * These face metering values come from older firmware. The H17
-	 * firmware starts with its own, which its face-aware AE uses.
-	 */
-	if (!h17) {
 		err = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
 								       ch);
 		if (err)
 			return err;
+
+		err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
+		if (err)
+			return err;
+
+		err = isp_cmd_ch_ae_stability_set(isp, ch, 32);
+		if (err)
+			return err;
+
+		err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch, 20);
+		if (err)
+			return err;
 	}
-
-	err = isp_cmd_apple_ch_ae_metering_mode_set(isp, ch, 3);
-	if (err)
-		return err;
-
-	err = isp_cmd_ch_ae_stability_set(isp, ch, 32);
-	if (err)
-		return err;
-
-	err = isp_cmd_ch_ae_stability_to_stable_set(isp, ch, 20);
-	if (err)
-		return err;
 
 	err = isp_cmd_ch_sif_pixel_format_set(isp, ch);
 	if (err)
@@ -2145,19 +2188,25 @@ int apple_isp_start_capture(struct apple_isp *isp)
 		return err;
 	}
 
-	/* The stream does not depend on it. */
-	if (isp->face_detection) {
-		int ret = isp_cmd_ch_face_detection_start(isp, isp->current_ch);
-
-		if (ret)
-			dev_warn(isp->dev, "face detection not started: %d\n", ret);
-	}
-
+	/* The stream does not depend on post-start histogram or AE refresh. */
 	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && !isp_is_p010(isp)) {
-		int ret = isp_cmd_ch_histogram_enable(isp, isp->current_ch, 1);
+		int ret;
 
+		ret = isp_cmd_ch_histogram_enable(isp, isp->current_ch, 1);
 		if (ret)
 			dev_warn(isp->dev, "H17 histogram enable failed: %d\n",
+				 ret);
+		ret = isp_cmd_apple_ch_ae_fd_scene_metering_config_set(isp,
+								       isp->current_ch);
+		if (ret)
+			dev_warn(isp->dev,
+				 "H17 post-start AE FD scene failed: %d\n",
+				 ret);
+		ret = isp_cmd_apple_ch_ae_metering_mode_set(isp,
+							    isp->current_ch, 3);
+		if (ret)
+			dev_warn(isp->dev,
+				 "H17 post-start AE metering failed: %d\n",
 				 ret);
 	}
 
@@ -2169,8 +2218,14 @@ void apple_isp_stop_capture(struct apple_isp *isp)
 	bool drained = false;
 
 	if (!isp->ipc_failed && isp->fw_state == ISP_FW_RUNNING &&
-	    !isp_cmd_ch_stop(isp, 0)) /* TODO channel mask */
+	    !isp_cmd_ch_stop(isp, 0)) { /* TODO channel mask */
 		drained = !isp_cmd_ch_buffer_return(isp, isp->current_ch);
+		if (isp->face_detection) {
+			isp_cmd_ch_face_detection_stop(isp, isp->current_ch);
+			isp_cmd_ch_face_detection_disable(isp, isp->current_ch);
+			isp->face_detection = false;
+		}
+	}
 
 	/* Without a drain receipt stop_camera() halts the firmware before clearing it. */
 	apple_isp_wdt_stop(isp);
