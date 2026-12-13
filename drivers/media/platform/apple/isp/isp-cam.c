@@ -1642,7 +1642,10 @@ static int isp_ch_configure_pools(struct apple_isp *isp, u32 ch)
 							  fmt->strides[1]);
 }
 
-static int isp_ch_configure_h17_denoise(struct apple_isp *isp, u32 ch)
+#define ISP_LSC_STRENGTH_AUTO 0xbf800000U /* -1.0f */
+
+static int isp_ch_configure_h17_pipeline(struct apple_isp *isp, u32 ch,
+					 const struct isp_preset *active)
 {
 	static const u32 mbnr_cfg[4] = {
 		0x80808080, 0x80808080, 0x01018080, 0x00010101,
@@ -1651,6 +1654,22 @@ static int isp_ch_configure_h17_denoise(struct apple_isp *isp, u32 ch)
 		0x00020000, 0x00960028, 0, 0, 0, 0x00008086, 0, 0,
 	};
 	int err;
+
+	err = isp_cmd_ch_ltm_gamma_set(isp, ch, 0);
+	if (err)
+		dev_warn(isp->dev, "H17 LTM gamma failed: %d\n", err);
+	err = isp_cmd_ch_ltm_mode_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 LTM mode failed: %d\n", err);
+	err = isp_cmd_ch_hdrc_enable(isp, ch, 0);
+	if (err)
+		dev_warn(isp->dev, "H17 HDRC disable failed: %d\n", err);
+	err = isp_cmd_apple_ch_awb_rgb_colorspace_set(isp, ch, 0);
+	if (err)
+		dev_warn(isp->dev, "H17 AWB RGB colorspace failed: %d\n", err);
+	err = isp_cmd_ch_car_enable(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 CAR enable failed: %d\n", err);
 
 	err = isp_cmd_ch_rnf_strength_set(isp, ch, 0, ISP_DEFAULT_SHARPNESS);
 	if (err)
@@ -1680,6 +1699,39 @@ static int isp_ch_configure_h17_denoise(struct apple_isp *isp, u32 ch)
 	if (err)
 		dev_warn(isp->dev, "H17 YCC histogram disable failed: %d\n", err);
 
+	if (isp_ane_mlvnr_usable(isp) && !isp_stream_is_desk(isp)) {
+		err = isp_cmd_ch_semantic_video_enable(isp, ch, 1);
+		if (err)
+			dev_warn(isp->dev, "H17 semantic video failed: %d\n",
+				 err);
+		err = isp_cmd_ch_semantic_awb_enable(isp, ch, 1);
+		if (err)
+			dev_warn(isp->dev, "H17 semantic AWB failed: %d\n",
+				 err);
+	}
+
+	err = isp_cmd_ch_cpp_mode_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 CPP mode failed: %d\n", err);
+	err = isp_cmd_ch_lsc_strength_set(isp, ch, ISP_LSC_STRENGTH_AUTO);
+	if (err)
+		dev_warn(isp->dev, "H17 LSC strength failed: %d\n", err);
+
+	if (active->max_rate <= ISP_FRAME_RATE_DEFAULT) {
+		err = isp_cmd_ch_sifr_skip_interval_set(isp, ch, 1);
+		if (err)
+			dev_warn(isp->dev, "H17 SIFR skip failed: %d\n", err);
+		err = isp_cmd_ch_hr_enable(isp, ch, 0, 1);
+		if (err)
+			dev_warn(isp->dev, "H17 HR enable failed: %d\n", err);
+		err = isp_cmd_ch_vhdr_dovi_metadata_enable(isp, ch, 0);
+		if (err)
+			dev_warn(isp->dev, "H17 VHDR DoVi failed: %d\n", err);
+		err = isp_cmd_ch_vhdr_enable(isp, ch, 0);
+		if (err)
+			dev_warn(isp->dev, "H17 VHDR disable failed: %d\n", err);
+	}
+
 	err = isp_cmd_ch_knob_manual_control(isp, ch, false);
 	if (err)
 		dev_warn(isp->dev, "H17 knob manual disable failed: %d\n", err);
@@ -1687,6 +1739,17 @@ static int isp_ch_configure_h17_denoise(struct apple_isp *isp, u32 ch)
 	err = isp_cmd_ch_be_lasetting_set(isp, ch, be_la);
 	if (err)
 		dev_warn(isp->dev, "H17 BE LA setting failed: %d\n", err);
+
+	err = isp_cmd_apple_ch_awb_temporal_stabilizer_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 AWB temporal stabilizer failed: %d\n",
+			 err);
+	err = isp_cmd_ch_awb_0411_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 AWB 0x0411 failed: %d\n", err);
+	err = isp_cmd_ch_awb_040f_set(isp, ch, 1);
+	if (err)
+		dev_warn(isp->dev, "H17 AWB 0x040f failed: %d\n", err);
 
 	return 0;
 }
@@ -1759,7 +1822,7 @@ select_config:
 		return err;
 
 	if (h17 && !isp_is_p010(isp)) {
-		err = isp_ch_configure_h17_denoise(isp, ch);
+		err = isp_ch_configure_h17_pipeline(isp, ch, &active);
 		if (err)
 			return err;
 	}
@@ -2088,6 +2151,14 @@ int apple_isp_start_capture(struct apple_isp *isp)
 
 		if (ret)
 			dev_warn(isp->dev, "face detection not started: %d\n", ret);
+	}
+
+	if (isp->hw->fw_abi == ISP_FW_ABI_H17 && !isp_is_p010(isp)) {
+		int ret = isp_cmd_ch_histogram_enable(isp, isp->current_ch, 1);
+
+		if (ret)
+			dev_warn(isp->dev, "H17 histogram enable failed: %d\n",
+				 ret);
 	}
 
 	return 0;
