@@ -10,7 +10,6 @@
 
 #include <linux/arch_topology.h>
 #include <linux/completion.h>
-#include <linux/cpuhotplug.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
 #include <linux/module.h>
@@ -93,7 +92,6 @@ struct dm_crypt_io {
 
 	union {
 		struct work_struct work;
-		struct kthread_work kwork;
 	};
 
 	struct convert_context ctx;
@@ -164,12 +162,6 @@ enum cipher_flags {
 	CRYPT_KEY_MAC_SIZE_SET,		/* The integrity_key_size option was used */
 };
 
-struct kcryptd_pcore_worker {
-	struct kthread_worker *worker;
-	unsigned int cpu;
-	bool is_top;
-};
-
 /*
  * The fields in here must be read only after initialization.
  */
@@ -181,15 +173,9 @@ struct crypt_config {
 
 	struct workqueue_struct *io_queue;
 	struct workqueue_struct *crypt_queue;
-	struct kcryptd_pcore_worker *pcore_workers;
-	struct hlist_node pcore_cpuhp_node;
-	unsigned int nr_pcores;
-	unsigned long pcore_min_cap;
-	atomic_t pcore_rr;
 #if IS_ENABLED(CONFIG_CRYPTO_AES_ARM64_CE_BLK)
 	arm64_ce_aes_xts_plain64_segs_fn fast_xts_crypt_segs;
 #endif
-	bool pcore_cpuhp_registered;
 	bool fast_xts;
 	bool nonrot;
 	unsigned int bulk_read_util_min;
@@ -2387,27 +2373,6 @@ static void kcryptd_bulk_read(struct work_struct *work)
 	sched_util_min_scope_exit(previous);
 }
 
-static void kcryptd_set_worker_uclamp(struct task_struct *task,
-				      unsigned int util_min)
-{
-#ifdef CONFIG_UCLAMP_TASK
-	struct sched_attr attr = {
-		.size = sizeof(attr),
-		.sched_flags = SCHED_FLAG_KEEP_ALL | SCHED_FLAG_UTIL_CLAMP_MIN,
-		.sched_util_min = util_min,
-	};
-
-	sched_setattr_nocheck(task, &attr);
-#endif
-}
-
-static void kcryptd_pcore_read(struct kthread_work *kwork)
-{
-	struct dm_crypt_io *io = container_of(kwork, struct dm_crypt_io, kwork);
-
-	kcryptd_crypt_read_convert(io);
-}
-
 static bool kcryptd_crypt_write_convert_nowait(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
@@ -2447,82 +2412,9 @@ static void kcryptd_crypt_read_convert_atomic(struct dm_crypt_io *io)
 	crypt_dec_pending(io);
 }
 
-/*
- * Bulk fast-XTS reads decrypt in place. Prefer idle performance cores
- * in a different cache cluster from the submitting CPU.
- *
- * Writes can block allocating an output buffer even when the submitter
- * is outside reclaim. Keep queued writes on the WQ_MEM_RECLAIM crypt
- * queue, including retries after a failed inline allocation.
- */
 static void kcryptd_queue_crypt_now(struct dm_crypt_io *io)
 {
 	struct crypt_config *cc = io->cc;
-
-	if (cc->fast_xts && bio_data_dir(io->base_bio) == READ &&
-	    io->base_bio->bi_iter.bi_size > SZ_16K &&
-	    !(io->base_bio->bi_opf & REQ_SWAP) && !current_is_kswapd() &&
-	    !(current->flags & PF_MEMALLOC) &&
-	    cc->pcore_workers && cc->nr_pcores) {
-		unsigned int nr = cc->nr_pcores;
-		unsigned int cur = raw_smp_processor_id();
-		int cur_cluster = topology_cluster_id(cur);
-		unsigned int start = atomic_fetch_inc_relaxed(&cc->pcore_rr);
-		int chosen = -1;
-		int fallback_top_idle = -1;
-		int fallback_idle = -1;
-		int fallback_top = -1;
-		int fallback_any = -1;
-		unsigned int tries;
-
-		for (tries = 0; tries < nr; tries++) {
-			unsigned int slot = (start + tries) % nr;
-			struct kcryptd_pcore_worker *w = &cc->pcore_workers[slot];
-			unsigned int cand = w->cpu;
-			bool is_remote;
-			bool is_idle;
-
-			if (nr > 1 && cand == cur)
-				continue;
-			if (!cpu_online(cand))
-				continue;
-			if (arch_scale_cpu_capacity(cand) < cc->pcore_min_cap)
-				continue;
-
-			is_remote = topology_cluster_id(cand) != cur_cluster;
-			is_idle = idle_cpu(cand);
-
-			if (w->is_top && is_remote && is_idle) {
-				chosen = slot;
-				break;
-			}
-			if (w->is_top && is_idle && fallback_top_idle < 0)
-				fallback_top_idle = slot;
-			if (is_idle && fallback_idle < 0)
-				fallback_idle = slot;
-			if (w->is_top && fallback_top < 0)
-				fallback_top = slot;
-			if (fallback_any < 0)
-				fallback_any = slot;
-		}
-		if (chosen < 0) {
-			if (fallback_top_idle >= 0)
-				chosen = fallback_top_idle;
-			else if (fallback_idle >= 0)
-				chosen = fallback_idle;
-			else if (fallback_top >= 0)
-				chosen = fallback_top;
-			else
-				chosen = fallback_any;
-		}
-		if (likely(chosen >= 0)) {
-			struct kcryptd_pcore_worker *w = &cc->pcore_workers[chosen];
-
-			kthread_init_work(&io->kwork, kcryptd_pcore_read);
-			kthread_queue_work(w->worker, &io->kwork);
-			return;
-		}
-	}
 
 	if (cc->bulk_read_util_min && bio_data_dir(io->base_bio) == READ &&
 	    io->base_bio->bi_iter.bi_size > PAGE_SIZE)
@@ -3005,54 +2897,6 @@ static void crypt_page_free(void *page, void *pool_data)
 	percpu_counter_sub(&cc->n_allocated_pages, 1);
 }
 
-static DEFINE_MUTEX(crypt_pcore_cpuhp_lock);
-static int crypt_pcore_cpuhp_state = -1;
-static unsigned int crypt_pcore_cpuhp_users;
-
-static int crypt_pcore_cpu_online(unsigned int cpu, struct hlist_node *node)
-{
-	struct crypt_config *cc = hlist_entry(node, struct crypt_config,
-					      pcore_cpuhp_node);
-	unsigned int i;
-
-	for (i = 0; i < cc->nr_pcores; i++) {
-		if (cc->pcore_workers[i].cpu == cpu) {
-			set_cpus_allowed_ptr(cc->pcore_workers[i].worker->task,
-					     cpumask_of(cpu));
-			break;
-		}
-	}
-	return 0;
-}
-
-static void crypt_destroy_pcore_workers(struct crypt_config *cc)
-{
-	unsigned int i;
-
-	if (!cc->pcore_workers)
-		return;
-
-	if (cc->pcore_cpuhp_registered) {
-		mutex_lock(&crypt_pcore_cpuhp_lock);
-		cpuhp_state_remove_instance_nocalls(crypt_pcore_cpuhp_state,
-						    &cc->pcore_cpuhp_node);
-		cc->pcore_cpuhp_registered = false;
-		if (--crypt_pcore_cpuhp_users == 0) {
-			cpuhp_remove_multi_state(crypt_pcore_cpuhp_state);
-			crypt_pcore_cpuhp_state = -1;
-		}
-		mutex_unlock(&crypt_pcore_cpuhp_lock);
-	}
-
-	for (i = 0; i < cc->nr_pcores; i++) {
-		if (cc->pcore_workers[i].worker)
-			kthread_destroy_worker(cc->pcore_workers[i].worker);
-	}
-	kfree(cc->pcore_workers);
-	cc->pcore_workers = NULL;
-	cc->nr_pcores = 0;
-}
-
 static void crypt_dtr(struct dm_target *ti)
 {
 	struct crypt_config *cc = ti->private;
@@ -3069,7 +2913,6 @@ static void crypt_dtr(struct dm_target *ti)
 		destroy_workqueue(cc->io_queue);
 	if (cc->crypt_queue)
 		destroy_workqueue(cc->crypt_queue);
-	crypt_destroy_pcore_workers(cc);
 
 	if (cc->workqueue_id)
 		ida_free(&workqueue_ida, cc->workqueue_id);
@@ -3571,110 +3414,6 @@ static bool crypt_can_fast_xts(struct crypt_config *cc)
 }
 
 /*
- * On heterogeneous CPUs (reported via arch_scale_cpu_capacity()), create one
- * dedicated kthread worker per performance core with a full-capacity
- * uclamp_min floor so bulk decryption stays off efficiency cores
- * and ramps cluster DVFS immediately. Respect DM_CRYPT_HIGH_PRIORITY for
- * MIN_NICE and restore CPU affinity across CPU hotplug / suspend-resume.
- */
-static void crypt_init_pcore_workers(struct crypt_config *cc)
-{
-	unsigned long smallest = SCHED_CAPACITY_SCALE, largest = 0, min_cap;
-	unsigned long *caps;
-	unsigned int cpu, count = 0, idx = 0;
-
-	if (!cc->fast_xts || test_bit(DM_CRYPT_SAME_CPU, &cc->flags) ||
-	    test_bit(DM_CRYPT_NO_READ_WORKQUEUE, &cc->flags))
-		return;
-
-	caps = kcalloc(nr_cpu_ids, sizeof(*caps), GFP_KERNEL);
-	if (!caps)
-		return;
-
-	for_each_possible_cpu(cpu) {
-		unsigned long cap = arch_scale_cpu_capacity(cpu);
-
-		caps[cpu] = cap;
-		if (!cap)
-			continue;
-		smallest = min(smallest, cap);
-		largest = max(largest, cap);
-	}
-	if (smallest >= largest)
-		goto out_free_caps;
-
-	/*
-	 * Admit every high-capacity core (>= 2/3 of peak capacity). This keeps
-	 * efficiency cores excluded on big.LITTLE SoCs once cpufreq normalizes
-	 * capacities (e.g. Apple M2 E-cores at cap 522/1024) while admitting
-	 * all middle + super cores on multi-tier performance chips without
-	 * E-cores (e.g. Apple M5 Pro/Max at cap 754 + 1024).
-	 */
-	min_cap = DIV_ROUND_UP(largest * 2, 3);
-	cc->pcore_min_cap = min_cap;
-
-	for_each_possible_cpu(cpu) {
-		if (caps[cpu] >= min_cap)
-			count++;
-	}
-	if (!count)
-		goto out_free_caps;
-
-	cc->pcore_workers = kcalloc(count, sizeof(*cc->pcore_workers), GFP_KERNEL);
-	if (!cc->pcore_workers)
-		goto out_free_caps;
-
-	for_each_possible_cpu(cpu) {
-		struct kthread_worker *kw;
-
-		if (caps[cpu] < min_cap)
-			continue;
-		if (idx >= count)
-			break;
-		kw = kthread_create_worker_on_node(0, cpu_to_node(cpu),
-						   "kcryptd_pc-%d/%u",
-						   cc->workqueue_id, cpu);
-		if (IS_ERR(kw)) {
-			while (idx--)
-				kthread_destroy_worker(cc->pcore_workers[idx].worker);
-			kfree(cc->pcore_workers);
-			cc->pcore_workers = NULL;
-			goto out_free_caps;
-		}
-		kthread_bind(kw->task, cpu);
-		if (test_bit(DM_CRYPT_HIGH_PRIORITY, &cc->flags))
-			set_user_nice(kw->task, MIN_NICE);
-		kcryptd_set_worker_uclamp(kw->task, SCHED_CAPACITY_SCALE);
-		cc->pcore_workers[idx].worker = kw;
-		cc->pcore_workers[idx].cpu = cpu;
-		cc->pcore_workers[idx].is_top = (caps[cpu] == largest);
-		idx++;
-	}
-	cc->nr_pcores = idx;
-	atomic_set(&cc->pcore_rr, 0);
-
-	mutex_lock(&crypt_pcore_cpuhp_lock);
-	if (crypt_pcore_cpuhp_state < 0) {
-		int state = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN,
-						    "md/dm-crypt:online",
-						    crypt_pcore_cpu_online,
-						    NULL);
-		if (state > 0)
-			crypt_pcore_cpuhp_state = state;
-	}
-	if (crypt_pcore_cpuhp_state > 0 &&
-	    cpuhp_state_add_instance_nocalls(crypt_pcore_cpuhp_state,
-					     &cc->pcore_cpuhp_node) == 0) {
-		crypt_pcore_cpuhp_users++;
-		cc->pcore_cpuhp_registered = true;
-	}
-	mutex_unlock(&crypt_pcore_cpuhp_lock);
-
-out_free_caps:
-	kfree(caps);
-}
-
-/*
  * Synchronous ciphers perform the conversion on the worker itself. A
  * short decryption burst can finish before its utilization estimate rises
  * enough to leave a small CPU. Request the first capacity above that CPU.
@@ -3927,7 +3666,6 @@ static int crypt_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 
 	cc->fast_xts = crypt_can_fast_xts(cc);
 	cc->nonrot = !blk_queue_rot(bdev_get_queue(cc->dev->bdev));
-	crypt_init_pcore_workers(cc);
 	cc->bulk_read_util_min = crypt_bulk_read_util_min(cc);
 	spin_lock_init(&cc->write_thread_lock);
 	cc->write_tree = RB_ROOT;
